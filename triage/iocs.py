@@ -30,6 +30,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,6 +53,7 @@ _INTERNAL = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "1
                                                "127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16")]
 
 
+@lru_cache(maxsize=65536)
 def _is_external_ip(value: str) -> bool:
     try:
         addr = ipaddress.ip_address(value)

@@ -5,7 +5,7 @@ PIP    ?= .venv/bin/pip
 
 .DEFAULT_GOAL := help
 
-.PHONY: help setup lint test simulate alerts triage report iocs evaluate navigator clean
+.PHONY: help setup lint test simulate alerts triage report iocs evaluate evaluate-batch bench navigator clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -37,6 +37,12 @@ iocs: ## Export IOCs to CSV + STIX 2.1
 
 evaluate: ## Score the LLM against the rule-only baseline
 	$(PYTHON) -m evaluation.evaluate
+
+evaluate-batch: ## Same, through the Message Batches API at half price (asynchronous)
+	$(PYTHON) -m evaluation.evaluate --batch
+
+bench: ## Time detection, enrichment, correlation and IOC extraction offline
+	$(PYTHON) -m evaluation.bench --scale 20
 
 navigator: ## Regenerate the ATT&CK Navigator coverage layer
 	$(PYTHON) -m detections.navigator

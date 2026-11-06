@@ -20,6 +20,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
+from functools import cache
 from typing import Any
 
 from detections.rules import load_rules
@@ -32,13 +33,40 @@ def _ts(event: Event) -> datetime:
     return datetime.fromisoformat(event["TimeGenerated"].replace("Z", "+00:00"))
 
 
+@cache
+def _terms_regex(terms: tuple[str, ...]) -> re.Pattern[str]:
+    """One compiled alternation per term list (longest first, so a short term can't shadow a long one)."""
+    alternation = "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{alternation})(?![A-Za-z0-9])", re.IGNORECASE)
+
+
 def _has_term(text: str, term: str) -> bool:
     """Approximate KQL ``has``: whole-term, case-insensitive match."""
-    return re.search(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", text, re.IGNORECASE) is not None
+    return _terms_regex((term,)).search(text) is not None
+
+
+def _has_any_term(text: str, terms: tuple[str, ...]) -> bool:
+    return _terms_regex(terms).search(text) is not None
+
+
+def _terms_in(text: str, terms: tuple[str, ...]) -> set[str]:
+    """Which of ``terms`` occur in ``text`` as whole terms (lower-cased)."""
+    return {m.lower() for m in _terms_regex(terms).findall(text)}
 
 
 def _contains(text: str, needle: str) -> bool:
     return needle.lower() in text.lower()
+
+
+def _contains_any(text: str, needles: tuple[str, ...]) -> bool:
+    """Case-insensitive substring test against many needles, lower-casing the text once."""
+    lowered = text.lower()
+    return any(n in lowered for n in _lowered(needles))
+
+
+@cache
+def _lowered(needles: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(n.lower() for n in needles)
 
 
 def make_alert_id(rule_id: str, *key_parts: Any) -> str:
@@ -110,13 +138,13 @@ def ssh_bruteforce(events: list[Event]) -> list[Alert]:
 def download_command(events: list[Event]) -> list[Alert]:
     tools = ("wget", "curl", "tftp", "ftpget")
     return _per_session("02_download_command",
-                        [e for e in _commands(events) if any(_has_term(e["input"], t) for t in tools)])
+                        [e for e in _commands(events) if _has_any_term(e["input"], tools)])
 
 
 def tmp_execution(events: list[Event]) -> list[Alert]:
     return _per_session("03_tmp_execution", [
         e for e in _commands(events)
-        if _has_term(e["input"], "chmod") and any(_contains(e["input"], d) for d in ("/tmp", "/var/tmp", "/dev/shm"))
+        if _has_term(e["input"], "chmod") and _contains_any(e["input"], ("/tmp", "/var/tmp", "/dev/shm"))
     ])
 
 
@@ -158,10 +186,11 @@ def system_discovery(events: list[Event]) -> list[Alert]:
         sessions[(event["src_ip"], event["session"])].append(event)
     alerts = []
     for (src_ip, session), group in sessions.items():
-        indicators = sorted({t for e in group for t in RECON_TERMS if _has_term(e["input"], t)})
+        found = {id(e): _terms_in(e["input"], RECON_TERMS) for e in group}
+        indicators = sorted(set().union(*found.values()))
         if len(indicators) < 3:
             continue
-        matching = [e for e in group if any(_has_term(e["input"], t) for t in indicators)]
+        matching = [e for e in group if found[id(e)]]
         alerts.append(build_alert(
             "06_system_discovery", src_ip, session, matching[0]["TimeGenerated"], matching[-1]["TimeGenerated"],
             {"Indicators": indicators, "Commands": list(dict.fromkeys(e["input"] for e in matching))[:25]},
@@ -176,7 +205,7 @@ MINER_MARKERS = ("xmrig", "minerd", "cpuminer", "stratum+tcp", "stratum+ssl", "d
 
 def cryptominer(events: list[Event]) -> list[Alert]:
     return _per_session("07_cryptominer",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in MINER_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], MINER_MARKERS)])
 
 
 # Case-sensitive on purpose: real busybox applets are lowercase, the Mirai probe token is not.
@@ -206,7 +235,7 @@ HISTORY_WIPE_MARKERS = ("history -c", "unset HISTFILE", "rm -f ~/.bash_history",
 
 def clear_history(events: list[Event]) -> list[Alert]:
     return _per_session("09_clear_history",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in HISTORY_WIPE_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], HISTORY_WIPE_MARKERS)])
 
 
 CRON_PERSIST_MARKERS = ("| crontab -", "crontab -e", "/etc/crontab", "/etc/cron.d", "/var/spool/cron")
@@ -214,7 +243,7 @@ CRON_PERSIST_MARKERS = ("| crontab -", "crontab -e", "/etc/crontab", "/etc/cron.
 
 def cron_persistence(events: list[Event]) -> list[Alert]:
     return _per_session("10_cron_persistence",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in CRON_PERSIST_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], CRON_PERSIST_MARKERS)])
 
 
 PASSWORD_CHANGE_MARKERS = ("chpasswd", "usermod -p")
@@ -222,7 +251,7 @@ PASSWORD_CHANGE_MARKERS = ("chpasswd", "usermod -p")
 
 def password_change(events: list[Event]) -> list[Alert]:
     return _per_session("11_password_change",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in PASSWORD_CHANGE_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], PASSWORD_CHANGE_MARKERS)])
 
 
 CRED_FILE_MARKERS = ("/etc/shadow", "/etc/gshadow")
@@ -230,7 +259,7 @@ CRED_FILE_MARKERS = ("/etc/shadow", "/etc/gshadow")
 
 def credential_file_access(events: list[Event]) -> list[Alert]:
     return _per_session("12_credential_file_access",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in CRED_FILE_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], CRED_FILE_MARKERS)])
 
 
 REVERSE_SHELL_MARKERS = ("/dev/tcp/", "nc -e", "ncat -e", "socat exec", "mkfifo", "bash -i", "sh -i")
@@ -238,7 +267,7 @@ REVERSE_SHELL_MARKERS = ("/dev/tcp/", "nc -e", "ncat -e", "socat exec", "mkfifo"
 
 def reverse_shell(events: list[Event]) -> list[Alert]:
     return _per_session("13_reverse_shell",
-                        [e for e in _commands(events) if any(_contains(e["input"], m) for m in REVERSE_SHELL_MARKERS)])
+                        [e for e in _commands(events) if _contains_any(e["input"], REVERSE_SHELL_MARKERS)])
 
 
 RULES: dict[str, Callable[[list[Event]], list[Alert]]] = {

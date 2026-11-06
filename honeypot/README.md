@@ -50,6 +50,8 @@ python -m detections.local_rules data/processed/live_rows.jsonl    # expect rule
 
 With Docker Desktop (Windows/macOS), connections from your own machine show up as the Docker gateway (`172.x.0.1`), not your IP. On a Linux VM, published ports use iptables DNAT, so Cowrie sees the real attacker address. In Git Bash, prefix `docker compose exec` commands with `MSYS_NO_PATHCONV=1` so `/state/...` is not rewritten to a Windows path.
 
+`docker ps` shows each service's health. Cowrie is checked on both listeners. The shipper and triage job write heartbeat files, and are healthy only if their last *successful* pass is recent (`docker compose exec shipper python -m ingestion.health /state/heartbeat.json`).
+
 Stop the stack when you're done (`docker compose ... down`). It listens on all interfaces.
 
 Cowrie's fake `wget`/`curl` refuse private and local addresses, so the sensor can't be used to reach your network. As a result, payload capture can't be tested against a server on your own machine.

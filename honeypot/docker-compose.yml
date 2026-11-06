@@ -28,6 +28,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
     pids_limit: 256
+    healthcheck:
+      # Both listeners accept connections (uses the image's own Python; no extra tools).
+      test: ["CMD", "/cowrie/cowrie-env/bin/python3", "-c",
+             "import socket; [socket.create_connection(('127.0.0.1', p), 3).close() for p in (2222, 2223)]"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   shipper:
     build:
@@ -43,6 +51,14 @@ services:
       SHIPPER_STATE_FILE: /state/ship_logs.json
       SHIPPER_DRY_RUN: ${SHIPPER_DRY_RUN:-0}
       SHIPPER_DRY_RUN_OUT: /state/cowrie_rows.jsonl
+      SHIPPER_HEARTBEAT: /state/heartbeat.json
+    healthcheck:
+      # Healthy only if a shipping pass succeeded in the last 2 minutes (passes run every 10s).
+      test: ["CMD", "python", "-m", "ingestion.health", "/state/heartbeat.json", "--max-age", "120"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     volumes:
       - cowrie-var:/cowrie-var:ro
       - shipper-state:/state
@@ -61,6 +77,14 @@ services:
     environment:
       COWRIE_DOWNLOADS_DIR: /cowrie-var/lib/cowrie/downloads
       TRIAGE_DAILY_BUDGET_USD: ${TRIAGE_DAILY_BUDGET_USD:-5}
+      TRIAGE_HEARTBEAT: /data/heartbeat.json
+    healthcheck:
+      # Cycles run every 10 minutes; unhealthy after ~30 minutes without a successful one.
+      test: ["CMD", "python", "-m", "ingestion.health", "/data/heartbeat.json", "--max-age", "1800"]
+      interval: 5m
+      timeout: 10s
+      retries: 2
+      start_period: 15m
     command: ["python", "-m", "triage.triage_agent", "--sentinel", "--lookback", "1h", "--watch", "10m",
               "--writeback", "${TRIAGE_WRITEBACK:-comment}", "--out", "/data/triage_results.jsonl"]
     volumes:

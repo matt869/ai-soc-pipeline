@@ -26,7 +26,7 @@ Developer shortcuts are in the [Makefile](Makefile) (`make help`); report securi
 | [detections/](detections/) | 13 scheduled KQL rules with Sigma equivalents, 7 hunting queries (incl. honeypot IOCs in production logs), Python mirror of the rules, ATT&CK mapping and Navigator layer |
 | [triage/](triage/) | Enrichment (activity, assets, intel, captured-payload analysis), campaign correlation, the Claude triage agent, daily budget cap, SQLite store, Sentinel write-back, Teams/Slack escalation alerts, analyst feedback loop, IOC export, HTML report |
 | [evaluation/](evaluation/) | Labelled alerts built from simulator ground truth, a prompt-injection test set, and scoring against a rule-only baseline |
-| [tests/](tests/) | 95 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics |
+| [tests/](tests/) | 107 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics, batch API, health checks, optimized-path equivalence |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Ruff, tests, Navigator-layer freshness, an offline pipeline run, PowerShell parsing and template validation on every push |
 
 ## Quick start (offline, no Azure needed)
@@ -45,6 +45,8 @@ python -m triage.report                                      # analyst queue -> 
 python -m triage.iocs --events data/raw/cowrie_simulated.json   # IOCs -> CSV + STIX 2.1
 python -m evaluation.evaluate                                # LLM vs baseline -> evaluation/results/report.md
 python -m evaluation.evaluate --mode alert                   # same, one request per alert, to compare cost
+python -m evaluation.evaluate --batch                        # same, via the Message Batches API at half price
+python -m evaluation.bench --scale 20                        # offline throughput of detect/enrich/correlate/IOCs
 python -m evaluation.evaluate --dataset evaluation/adversarial_alerts.csv --mode alert   # prompt-injection resistance
 python -m triage.payloads <cowrie downloads dir>             # static analysis of captured payloads
 python -m detections.navigator                               # ATT&CK Navigator coverage layer
@@ -99,7 +101,7 @@ See [honeypot/README.md](honeypot/README.md) for operating the sensor safely, an
 
 ## Configuration
 
-All settings live in `.env` ([.env.example](.env.example)). The triage agent defaults to `claude-opus-5-5` at effort `medium`, with server-side refusal fallbacks enabled (`TRIAGE_FALLBACKS=default`). `TRIAGE_DAILY_BUDGET_USD` caps estimated API spend per UTC day. Once it's reached, alerts wait for the next day and show up as needing manual review. Threat-intel lookups (AbuseIPDB, GreyNoise, and MalwareBazaar/VirusTotal for payload hashes) run only when their keys are set.
+All settings live in `.env` ([.env.example](.env.example)). In Docker, all three services have health checks: Cowrie on both listeners, and the shipper and triage job through heartbeat files that only count *successful* passes (`python -m ingestion.health`). The triage agent defaults to `claude-opus-5-5` at effort `medium`, with server-side refusal fallbacks enabled (`TRIAGE_FALLBACKS=default`). `TRIAGE_DAILY_BUDGET_USD` caps estimated API spend per UTC day. Once it's reached, alerts wait for the next day and show up as needing manual review. Threat-intel lookups (AbuseIPDB, GreyNoise, and MalwareBazaar/VirusTotal for payload hashes) run only when their keys are set.
 
 ## Requirements
 

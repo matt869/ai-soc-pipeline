@@ -17,6 +17,8 @@ python -m triage.triage_agent --sentinel --lookback 1h --watch 10m --writeback c
 - **Watch mode** re-runs the detections every interval over the lookback window. The SQLite store (`data/soc.db`) records every verdict, so an alert seen again in the next window is not paid for twice. Failed attempts (API error, refusal) are retried on the next cycle.
 - **Cases.** New alerts are grouped by source IP and shared infrastructure, and each case costs one Claude call.
 - **Host it** with `docker compose --profile triage up -d` on the honeypot VM: the service runs as the cowrie uid, so it can read captured payloads for static analysis. It also runs as an Azure Container Apps job or anywhere with network access to Azure and the Anthropic API.
+- **Health.** `--heartbeat <file>` (`TRIAGE_HEARTBEAT`; set in the compose service) records every cycle. `python -m ingestion.health <file> --max-age 1800` exits non-zero unless a cycle *succeeded* recently, so a job that is running but failing every request (revoked key, broken workspace permissions) shows as unhealthy in Docker instead of looking fine.
+- **Backfills.** For a one-off triage of a large backlog, `--batch` (without `--watch`) uses the Message Batches API at half price. Results arrive asynchronously, usually within the hour.
 - **Daily budget.** `TRIAGE_DAILY_BUDGET_USD` (default 5 in the compose service) stops API calls once the day's estimated spend reaches the cap. Attackers control alert volume, so set a cap. Skipped alerts are stored as "needs manual review" and retried the next UTC day.
 
 It needs:

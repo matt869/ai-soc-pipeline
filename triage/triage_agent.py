@@ -39,7 +39,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 from triage.correlate import Case, build_cases
-from triage.enrich import EventSource, IntelCache, LocalEventSource, enrich
+from triage.enrich import EventSource, IntelCache, LocalEventSource, enrich_all
 
 log = logging.getLogger("triage")
 
@@ -157,15 +157,7 @@ class TriageAgent:
         Token usage is attached to the first alert's record only, so summing usage
         over records gives the true cost.
         """
-        shared = self._call(build_case_message(case))
-        records = []
-        for i, alert in enumerate(case.alerts):
-            record = {"alert_id": alert["alert_id"], "case_id": case.case_id, "case_size": len(case.alerts), **shared}
-            if i:
-                record.pop("usage", None)
-                record["latency_ms"] = None
-            records.append(record)
-        return records
+        return expand_case(case, self._call(build_case_message(case)))
 
     def _call(self, user_message: str) -> dict[str, Any]:
         record: dict[str, Any] = {"model_requested": self.model, "triage": None}
@@ -183,7 +175,10 @@ class TriageAgent:
             return record
         finally:
             record["latency_ms"] = round((time.monotonic() - started) * 1000)
+        return self._parse_response(response, record)
 
+    def _parse_response(self, response, record: dict[str, Any]) -> dict[str, Any]:
+        """Validate one Messages API response into ``record`` (shared by live and batch requests)."""
         usage = response.usage
         record.update({
             "model_served": response.model,
@@ -197,7 +192,7 @@ class TriageAgent:
             },
         })
         if self.budget is not None:
-            self.budget.record(record["usage"], response.model)
+            self.budget.record(record["usage"], response.model, batch=bool(record.get("batch")))
         if response.stop_reason == "refusal":
             details = getattr(response, "stop_details", None)
             record["error"] = f"refused (category: {getattr(details, 'category', None)})"
@@ -220,9 +215,79 @@ class TriageAgent:
         return record
 
 
+def expand_case(case: Case, shared: dict[str, Any]) -> list[dict[str, Any]]:
+    """One record per alert from a case-level result. Usage is kept on the first alert only,
+    so summing usage over records gives the true cost."""
+    records = []
+    for i, alert in enumerate(case.alerts):
+        record = {"alert_id": alert["alert_id"], "case_id": case.case_id, "case_size": len(case.alerts), **shared}
+        if i:
+            record.pop("usage", None)
+            record["latency_ms"] = None
+        records.append(record)
+    return records
+
+
+def triage_batch(agent: TriageAgent, messages: dict[str, str], poll_seconds: float = 30,
+                 timeout_seconds: float = 24 * 3600, sleep=None) -> dict[str, dict[str, Any]]:
+    """Run many triage requests through the Message Batches API (50% of the live price).
+
+    ``messages`` maps a custom id (``^[A-Za-z0-9_-]{1,64}$``) to a user message; returns custom id -> record.
+    Server-side fallbacks are not accepted by the Batches API, so a refused request comes back as a refusal
+    error (the record says so) and can be retried live. Results can take up to 24 hours; most batches
+    finish within the hour. Not for latency-sensitive work: use it for evaluations and backfills.
+    """
+    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+    from anthropic.types.messages.batch_create_params import Request
+
+    if not messages:
+        return {}
+    plain = TriageAgent(client=agent.client, model=agent.model, effort=agent.effort, fallbacks=False,
+                        system_prompt=agent.system_prompt)
+    requests = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**plain.request_params(msg)))
+                for cid, msg in messages.items()]
+    batch = agent.client.messages.batches.create(requests=requests)
+    log.info("Submitted batch %s with %d requests", batch.id, len(requests))
+    waited = 0.0
+    while batch.processing_status != "ended":
+        if waited >= timeout_seconds:
+            raise TimeoutError(f"batch {batch.id} still {batch.processing_status} after {waited:.0f}s")
+        (sleep or time.sleep)(poll_seconds)
+        waited += poll_seconds
+        batch = agent.client.messages.batches.retrieve(batch.id)
+        counts = batch.request_counts
+        log.info("Batch %s: %s (processing %s, succeeded %s, errored %s)", batch.id, batch.processing_status,
+                 counts.processing, counts.succeeded, counts.errored)
+
+    records: dict[str, dict[str, Any]] = {}
+    for item in agent.client.messages.batches.results(batch.id):
+        record: dict[str, Any] = {"model_requested": agent.model, "triage": None, "batch": batch.id,
+                                  "latency_ms": None}
+        if item.result.type == "succeeded":
+            records[item.custom_id] = agent._parse_response(item.result.message, record)
+        else:
+            error = getattr(item.result, "error", None)
+            detail = getattr(getattr(error, "error", None), "message", None) or getattr(error, "type", None)
+            record["error"] = f"batch request {item.result.type}" + (f": {detail}" if detail else "")
+            records[item.custom_id] = record
+    for cid in messages.keys() - records.keys():
+        records[cid] = {"model_requested": agent.model, "triage": None, "batch": batch.id,
+                        "error": "missing from batch results"}
+    return records
+
+
 def triage_pairs(agent: TriageAgent, pairs: list[tuple[dict[str, Any], dict[str, Any]]], mode: str,
-                 workers: int) -> dict[str, dict[str, Any]]:
+                 workers: int, batch: bool = False) -> dict[str, dict[str, Any]]:
     """Triage (alert, enrichment) pairs per case or per alert. Returns alert_id -> result record."""
+    if batch:
+        if mode == "case":
+            cases = build_cases(pairs)
+            out = triage_batch(agent, {c.case_id: build_case_message(c) for c in cases})
+            results = [r for c in cases for r in expand_case(c, out[c.case_id])]
+        else:
+            out = triage_batch(agent, {a["alert_id"]: build_user_message(a, e) for a, e in pairs})
+            results = [{"alert_id": a["alert_id"], **out[a["alert_id"]]} for a, _ in pairs]
+        return {r["alert_id"]: r for r in results}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         if mode == "case":
             results = [r for batch in pool.map(agent.triage_case, build_cases(pairs)) for r in batch]
@@ -292,8 +357,8 @@ def run_cycle(args: argparse.Namespace, agent: TriageAgent | None, store, writer
         log.info("Nothing new to triage")
         return 0
 
-    pairs = [(alert, enrich(alert, source, with_intel=not args.no_intel, cache=cache, payload_dir=args.payload_dir))
-             for alert in alerts]
+    contexts = enrich_all(alerts, source, with_intel=not args.no_intel, cache=cache, payload_dir=args.payload_dir)
+    pairs = list(zip(alerts, contexts, strict=True))
 
     if args.dry_run:
         dry = TriageAgent(client=anthropic.Anthropic(api_key="dry-run"))
@@ -304,7 +369,7 @@ def run_cycle(args: argparse.Namespace, agent: TriageAgent | None, store, writer
         return 0
 
     assert agent is not None
-    results = triage_pairs(agent, pairs, args.mode, args.workers)
+    results = triage_pairs(agent, pairs, args.mode, args.workers, batch=args.batch)
     calls = len({r.get("case_id") or r["alert_id"] for r in results.values()})
     log.info("%d alerts triaged with %d API call(s)", len(results), calls)
 
@@ -314,8 +379,8 @@ def run_cycle(args: argparse.Namespace, agent: TriageAgent | None, store, writer
         for alert, enrichment in pairs:
             result = results[alert["alert_id"]]
             fh.write(json.dumps({"alert": alert, "enrichment": enrichment, "result": result}) + "\n")
-            if store is not None:
-                store.save(alert, enrichment, result)
+    if store is not None:
+        store.save_many((alert, enrichment, results[alert["alert_id"]]) for alert, enrichment in pairs)
 
     if writer is not None:
         for alert, _ in pairs:
@@ -350,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--sentinel", action="store_true", help="run the KQL detections in Sentinel instead")
     src.add_argument("--lookback", type=parse_duration, default=timedelta(hours=24), help="Sentinel window (default 24h)")
     parser.add_argument("--rule", action="append", help="only this rule id (repeatable), e.g. 02_download_command")
+    parser.add_argument("--batch", action="store_true",
+                        help="backfill through the Message Batches API at half price (asynchronous, not with --watch)")
     parser.add_argument("--mode", choices=("case", "alert"), default="case",
                         help="one request per correlated case (default) or per alert")
     parser.add_argument("--limit", type=int, help="triage at most N new alerts per cycle")
@@ -371,10 +438,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--notify-min-severity", default=os.getenv("TRIAGE_NOTIFY_MIN_SEVERITY", "medium"),
                         choices=("informational", "low", "medium", "high", "critical"),
                         help="only notify escalated cases at or above this severity (default medium)")
+    parser.add_argument("--heartbeat", default=os.getenv("TRIAGE_HEARTBEAT"),
+                        help="with --watch: write a JSON heartbeat after every cycle (read by python -m ingestion.health)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    if args.batch and args.watch:
+        parser.error("--batch is for backfills and evaluations; batches can take hours, so not with --watch")
 
     from triage.store import Store
 
@@ -413,11 +485,18 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    from ingestion.health import write_heartbeat
+
     while not stopping:
         try:
-            run_cycle(args, agent, store, writer, cache, notifier)
-        except Exception:
+            status = run_cycle(args, agent, store, writer, cache, notifier)
+            spent = budget.describe() if budget is not None else None
+            # A cycle where every request failed counts as unhealthy (e.g. a revoked API key).
+            write_heartbeat(args.heartbeat, ok=status == 0, budget=spent,
+                            error=None if status == 0 else "every triage request in the cycle failed")
+        except Exception as exc:
             log.exception("Triage cycle failed; retrying next interval")
+            write_heartbeat(args.heartbeat, ok=False, error=str(exc)[:300])
         deadline = time.monotonic() + args.watch.total_seconds()
         while not stopping and time.monotonic() < deadline:
             time.sleep(1)

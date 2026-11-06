@@ -93,6 +93,25 @@ Both detection paths (Sentinel via `triage/sentinel.py`, local via `detections/l
 - `fallbacks: "default"` re-runs a request on Anthropic's recommended fallback model if a safety classifier declines it. That matters for security content full of malware commands.
 - A refusal that survives the fallback is recorded as an error and routed to a human.
 
+## Performance
+
+Measured with `python -m evaluation.bench` (best of 3, 14,657 simulated events → 1,270 alerts → 208 cases, no API calls):
+
+| Stage | Before | After | How |
+|---|---|---|---|
+| Detection (13 rules) | 0.156 s | 0.056 s | One compiled alternation regex per keyword list instead of a regex compile per (command, term); text lower-cased once per command |
+| Enrichment | 0.360 s | 0.199 s | Asset inventory parsed once per file version (it was re-read from disk for every alert); IP classification cached |
+| IOC extraction | 0.077 s | 0.033 s | IP classification cached |
+
+A golden-output check confirmed that alerts, enrichment and cases are byte-identical before and after.
+
+The larger wins are in the production paths, which the offline benchmark can't show:
+
+- **Sentinel context:** `enrich_all` fetches activity for up to 200 sources per Log Analytics query, instead of one query per alert. In a test, 500 alerts from 250 sources went from 500 queries to 2. IPs are validated before they reach KQL.
+- **Threat intel:** every distinct routable IP is looked up once, concurrently (8 workers), over one pooled HTTPS session. The intel cache is written to disk once per cycle (atomically, dropping expired entries) instead of on every lookup.
+- **Store:** SQLite runs in WAL mode with `synchronous=NORMAL`, and a cycle's results are written in one transaction (about 4× faster at 2,000 alerts). The report and the feedback CLI can read while watch mode writes.
+- **API cost:** `--batch` sends evaluations and backfills through the Message Batches API at half price. That API rejects server-side fallbacks, so batch mode runs without them, and refusals come back as errors to retry live.
+
 ## Failure modes
 
 | Failure | Behaviour |

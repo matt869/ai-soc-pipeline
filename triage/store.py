@@ -76,6 +76,11 @@ class Store:
         self._lock = threading.Lock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        # WAL lets the HTML report / feedback CLI read while watch mode writes, and with
+        # synchronous=NORMAL a commit no longer waits for a full fsync of the main file.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
         self._migrate()
 
@@ -103,23 +108,33 @@ class Store:
         return done
 
     def save(self, alert: dict[str, Any], enrichment: dict[str, Any] | None, result: dict[str, Any]) -> None:
-        triage = result.get("triage") or {}
+        self.save_many([(alert, enrichment, result)])
+
+    def save_many(self, records) -> None:
+        """Store (alert, enrichment, result) triples in one transaction (one commit per cycle, not per alert)."""
+        now = _now()
+        alert_rows, verdict_rows = [], []
+        for alert, enrichment, result in records:
+            triage = result.get("triage") or {}
+            alert_rows.append((alert["alert_id"], alert["rule_id"], alert["src_ip"], alert["first_seen"],
+                               alert["last_seen"], json.dumps(alert),
+                               json.dumps(enrichment) if enrichment is not None else None, now))
+            verdict_rows.append((alert["alert_id"], result.get("case_id"), triage.get("verdict"), triage.get("severity"),
+                                 None if not triage else int(triage["escalate"]), triage.get("confidence"),
+                                 json.dumps(result), result.get("error"), now))
         with self._lock, self.db:
-            self.db.execute(
+            self.db.executemany(
                 "INSERT INTO alerts (alert_id, rule_id, src_ip, first_seen, last_seen, alert_json, enrichment_json, "
                 "created_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(alert_id) DO UPDATE SET "
                 "last_seen=excluded.last_seen, alert_json=excluded.alert_json, enrichment_json=excluded.enrichment_json",
-                (alert["alert_id"], alert["rule_id"], alert["src_ip"], alert["first_seen"], alert["last_seen"],
-                 json.dumps(alert), json.dumps(enrichment) if enrichment is not None else None, _now()))
-            self.db.execute(
+                alert_rows)
+            self.db.executemany(
                 "INSERT INTO verdicts (alert_id, case_id, verdict, severity, escalate, confidence, result_json, error, "
                 "triaged_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(alert_id) DO UPDATE SET "
                 "case_id=excluded.case_id, verdict=excluded.verdict, severity=excluded.severity, "
                 "escalate=excluded.escalate, confidence=excluded.confidence, result_json=excluded.result_json, "
                 "error=excluded.error, triaged_at=excluded.triaged_at",
-                (alert["alert_id"], result.get("case_id"), triage.get("verdict"), triage.get("severity"),
-                 None if not triage else int(triage["escalate"]), triage.get("confidence"), json.dumps(result),
-                 result.get("error"), _now()))
+                verdict_rows)
 
     def mark_written_back(self, alert_id: str, status: str, incident_id: str | None = None) -> None:
         with self._lock, self.db:

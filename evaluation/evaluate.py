@@ -9,6 +9,8 @@ dropping real intrusions.
     python -m evaluation.evaluate
     # ...or one per alert, to compare cost and accuracy
     python -m evaluation.evaluate --mode alert
+    # ...or through the Message Batches API at half the price (results within 24h, usually <1h)
+    python -m evaluation.evaluate --batch
 
     # Re-score saved predictions without calling the API
     python -m evaluation.evaluate --predictions evaluation/results/predictions.jsonl
@@ -55,10 +57,10 @@ def baseline_predictions(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     }
 
 
-def run_agent(rows: list[dict[str, Any]], workers: int, mode: str) -> dict[str, dict[str, Any]]:
+def run_agent(rows: list[dict[str, Any]], workers: int, mode: str, batch: bool = False) -> dict[str, dict[str, Any]]:
     from triage.triage_agent import TriageAgent, triage_pairs
 
-    preds = triage_pairs(TriageAgent(), [(r["alert"], r["context"]) for r in rows], mode, workers)
+    preds = triage_pairs(TriageAgent(), [(r["alert"], r["context"]) for r in rows], mode, workers, batch=batch)
     for row in rows:
         result = preds[row["alert_id"]]
         status = result["triage"]["verdict"] if result.get("triage") else f"ERROR {result.get('error')}"
@@ -158,7 +160,7 @@ def usage_stats(preds: dict[str, dict[str, Any]]) -> dict[str, Any]:
         model = p.get("model_served") or p.get("model_requested")
         if model:
             served[model] += 1
-        cost += cost_usd(usage, model)
+        cost += cost_usd(usage, model, batch=bool(p.get("batch")))
     lat_sorted = sorted(latencies)
     return {
         "api_calls": len({p.get("case_id") or alert_id for alert_id, p in preds.items()}),
@@ -239,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline-only", action="store_true")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--batch", action="store_true",
+                        help="submit through the Message Batches API (50%% cheaper, asynchronous; no server-side fallbacks)")
     parser.add_argument("--mode", choices=("case", "alert"), default="case",
                         help="one request per correlated case (default) or per alert")
     parser.add_argument("--results-dir", default=str(HERE / "results"))
@@ -262,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
                     record = json.loads(line)
                     preds[record["alert_id"]] = record
         else:
-            preds = run_agent(rows, args.workers, args.mode)
+            preds = run_agent(rows, args.workers, args.mode, args.batch)
             predictions_path = results_dir / f"predictions-{args.mode}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.jsonl"
             predictions_path.write_text("".join(json.dumps(p) + "\n" for p in preds.values()), encoding="utf-8")
         agent_metrics = score(rows, preds)

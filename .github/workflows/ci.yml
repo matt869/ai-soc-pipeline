@@ -38,6 +38,7 @@ jobs:
           python -m triage.payloads honeypot/Dockerfile.shipper > /dev/null
           python -m triage.triage_agent --events data/raw/cowrie_simulated.json --no-intel --dry-run > /dev/null
           python -m evaluation.evaluate --baseline-only > /dev/null
+          python -m evaluation.bench --scale 5
 
   powershell:
     runs-on: ubuntu-latest

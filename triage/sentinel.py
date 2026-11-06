@@ -8,6 +8,7 @@ DefaultAzureCredential (az login, managed identity, or service-principal env var
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -42,6 +43,14 @@ def _rows(result) -> list[dict[str, Any]]:
     return rows
 
 
+def _valid_ip(value: Any) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def _iso(value: Any) -> str | None:
     if isinstance(value, datetime):
         return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -59,18 +68,47 @@ def _jsonable(value: Any) -> Any:
 
 
 class SentinelEventSource:
+    PREFETCH_CHUNK = 200  # source IPs per batched context query
+    MAX_EVENTS_PER_IP = 2000
+
     def __init__(self, workspace_id: str, client=None):
         self.workspace_id = workspace_id
         self.client = client or _client()
+        self._cache: dict[str, list[dict[str, Any]]] = {}
+        self._cached_window: tuple[datetime, datetime] | None = None
+        self.queries = 0
 
     def query(self, kql: str, timespan) -> list[dict[str, Any]]:
+        self.queries += 1
         return _rows(self.client.query_workspace(self.workspace_id, kql, timespan=timespan))
 
+    def _context_kql(self, ips: list[str]) -> str:
+        # Only syntactically valid IPs ever reach the query text, so attacker data can't inject KQL.
+        in_list = ", ".join(f'"{ip}"' for ip in ips)
+        return (f"Cowrie_CL | where src_ip in ({in_list}) | project {', '.join(COLUMNS)} "
+                "| order by TimeGenerated asc")
+
+    def prefetch(self, ips, start: datetime, end: datetime) -> None:
+        """Load the activity of many sources in a few queries instead of one query per alert."""
+        valid = sorted({ip for ip in ips if _valid_ip(ip)})
+        self._cache = {ip: [] for ip in valid}
+        self._cached_window = (start, end)
+        for i in range(0, len(valid), self.PREFETCH_CHUNK):
+            chunk = valid[i:i + self.PREFETCH_CHUNK]
+            for row in self.query(self._context_kql(chunk), (start, end)):
+                events = self._cache[row["src_ip"]]
+                if len(events) < self.MAX_EVENTS_PER_IP:
+                    events.append({k: _jsonable(v) for k, v in row.items()})
+
     def events_for_ip(self, ip: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
-        safe_ip = ip.replace('"', "")
-        kql = (f'Cowrie_CL | where src_ip == "{safe_ip}" | project {", ".join(COLUMNS)} '
-               "| order by TimeGenerated asc | take 2000")
-        return [{k: _jsonable(v) for k, v in row.items()} for row in self.query(kql, (start, end))]
+        if not _valid_ip(ip):
+            return []
+        window = self._cached_window
+        if ip in self._cache and window and window[0] <= start and end <= window[1]:
+            lo, hi = _iso(start), _iso(end)
+            return [e for e in self._cache[ip] if lo <= e["TimeGenerated"] <= hi]
+        rows = self.query(self._context_kql([ip]) + f" | take {self.MAX_EVENTS_PER_IP}", (start, end))
+        return [{k: _jsonable(v) for k, v in row.items()} for row in rows]
 
     def run_detections(self, lookback: timedelta, rule_ids: list[str] | None = None) -> list[dict[str, Any]]:
         alerts = []

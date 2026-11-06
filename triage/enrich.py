@@ -15,9 +15,13 @@ import ipaddress
 import json
 import logging
 import os
+import threading
 import time
 from collections import Counter
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -62,36 +66,47 @@ def _parse(ts: str) -> datetime:
 _INTERNAL_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
 
 
-def classify_ip(ip: str) -> dict[str, Any]:
+@lru_cache(maxsize=65536)
+def _classify(ip: str) -> tuple[tuple[str, Any], ...]:
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
-        return {"valid": False}
+        return (("valid", False),)
     internal = any(addr in net for net in _INTERNAL_NETS)
-    return {
-        "valid": True,
-        "internal": internal,
-        "globally_routable": addr.is_global,
-        "note": "RFC1918/CGNAT address inside our network" if internal
-        else None if addr.is_global else "reserved/documentation range (not internet-routable)",
-    }
+    note = ("RFC1918/CGNAT address inside our network" if internal
+            else None if addr.is_global else "reserved/documentation range (not internet-routable)")
+    return (("valid", True), ("internal", internal), ("globally_routable", addr.is_global), ("note", note))
 
 
-def lookup_asset(ip: str, path: Path = KNOWN_ASSETS_PATH) -> dict[str, Any] | None:
-    try:
-        inventory = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    addr = ipaddress.ip_address(ip)
+def classify_ip(ip: str) -> dict[str, Any]:
+    # Cached as an immutable tuple; every caller gets its own dict.
+    return dict(_classify(ip))
+
+
+@lru_cache(maxsize=8)
+def _load_inventory(path: str, mtime_ns: int) -> tuple[tuple[Any, dict[str, Any]], ...]:
+    """Parse the asset inventory once per file version (the mtime is part of the cache key)."""
+    inventory = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = []
     for key, asset in inventory.items():
         if key.startswith("_"):
             continue
         try:
-            if addr in ipaddress.ip_network(key, strict=False):
-                return asset
+            entries.append((ipaddress.ip_network(key, strict=False), asset))
         except ValueError:
             continue
-    return None
+    # Most specific network first, so a /32 entry wins over a /24 that contains it.
+    entries.sort(key=lambda e: e[0].prefixlen, reverse=True)
+    return tuple(entries)
+
+
+def lookup_asset(ip: str, path: Path = KNOWN_ASSETS_PATH) -> dict[str, Any] | None:
+    try:
+        entries = _load_inventory(str(path), path.stat().st_mtime_ns)
+        addr = ipaddress.ip_address(ip)
+    except (FileNotFoundError, ValueError):
+        return None
+    return next((asset for network, asset in entries if addr in network), None)
 
 
 # --- activity summary --------------------------------------------------------------
@@ -137,8 +152,19 @@ def summarize_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
 # --- threat intel --------------------------------------------------------------------
 
 class IntelCache:
+    """Disk-backed cache of threat-intel answers.
+
+    Writes are batched: ``put`` only marks the cache dirty, and ``flush`` (called at the
+    end of each triage cycle, and at most every ``FLUSH_EVERY`` puts) writes the file
+    atomically. Previously every lookup rewrote the whole file.
+    """
+
+    FLUSH_EVERY = 50
+
     def __init__(self, path: Path = CACHE_PATH):
         self.path = path
+        self._lock = threading.Lock()
+        self._pending = 0
         try:
             self.data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
@@ -151,13 +177,32 @@ class IntelCache:
         return None
 
     def put(self, key: str, value: Any) -> None:
-        self.data[key] = {"fetched": time.time(), "value": value}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data), encoding="utf-8")
+        with self._lock:
+            self.data[key] = {"fetched": time.time(), "value": value}
+            self._pending += 1
+            due = self._pending >= self.FLUSH_EVERY
+        if due:
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._pending:
+                return
+            cutoff = time.time() - CACHE_TTL.total_seconds()
+            self.data = {k: v for k, v in self.data.items() if v["fetched"] >= cutoff}  # drop expired entries
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self.data), encoding="utf-8")
+            os.replace(tmp, self.path)
+            self._pending = 0
+
+
+# One pooled HTTP session for all intel APIs: keeps TLS connections alive across lookups.
+_HTTP = requests.Session()
 
 
 def abuseipdb(ip: str, api_key: str, timeout: float = 10) -> dict[str, Any]:
-    resp = requests.get(
+    resp = _HTTP.get(
         "https://api.abuseipdb.com/api/v2/check",
         params={"ipAddress": ip, "maxAgeInDays": 90},
         headers={"Key": api_key, "Accept": "application/json"},
@@ -180,7 +225,7 @@ def greynoise(ip: str, api_key: str | None, timeout: float = 10) -> dict[str, An
     headers = {"Accept": "application/json"}
     if api_key:
         headers["key"] = api_key
-    resp = requests.get(f"https://api.greynoise.io/v3/community/{ip}", headers=headers, timeout=timeout)
+    resp = _HTTP.get(f"https://api.greynoise.io/v3/community/{ip}", headers=headers, timeout=timeout)
     if resp.status_code == 404:
         return {"seen": False}
     resp.raise_for_status()
@@ -192,6 +237,20 @@ def greynoise(ip: str, api_key: str | None, timeout: float = 10) -> dict[str, An
         "name": d.get("name"),
         "last_seen": d.get("last_seen"),
     }
+
+
+def prefetch_intel(ips: Iterable[str], cache: IntelCache, workers: int = 8) -> None:
+    """Look up every routable IP concurrently, so the per-alert enrichment hits a warm cache.
+
+    Lookups are network-bound and independent; doing them in parallel turns N sequential
+    round trips into roughly N / workers.
+    """
+    unique = sorted({ip for ip in ips if classify_ip(ip).get("globally_routable")})
+    if not unique:
+        return
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(unique)))) as pool:
+        list(pool.map(lambda ip: threat_intel(ip, cache), unique))
+    cache.flush()
 
 
 def threat_intel(ip: str, cache: IntelCache | None = None) -> dict[str, Any]:
@@ -256,8 +315,7 @@ def enrich(alert: dict[str, Any], source: EventSource | None, with_intel: bool =
     context["known_asset"] = asset or ("no inventory entry for this internal address"
                                        if context["ip"].get("internal") else None)
     if source is not None:
-        start = _parse(alert["first_seen"]) - CONTEXT_WINDOW
-        end = _parse(alert["last_seen"]) + timedelta(hours=1)
+        start, end = _alert_window(alert)
         context["activity_window"] = {"start": _iso(start), "end": _iso(end)}
         context["source_activity"] = summarize_activity(source.events_for_ip(ip, start, end))
     if with_intel:
@@ -268,3 +326,29 @@ def enrich(alert: dict[str, Any], source: EventSource | None, with_intel: bool =
         if payloads:
             context["payloads"] = payloads
     return context
+
+
+def _alert_window(alert: dict[str, Any]) -> tuple[datetime, datetime]:
+    return _parse(alert["first_seen"]) - CONTEXT_WINDOW, _parse(alert["last_seen"]) + timedelta(hours=1)
+
+
+def enrich_all(alerts: list[dict[str, Any]], source: EventSource | None, with_intel: bool = True,
+               cache: IntelCache | None = None, payload_dir: str | None = None) -> list[dict[str, Any]]:
+    """Enrich a batch of alerts with as few round trips as possible.
+
+    * Sentinel activity for every source is fetched in batched queries up front
+      (instead of one Log Analytics query per alert), when the source supports it.
+    * Threat intel for every distinct routable IP is looked up concurrently, once.
+    * The intel cache is written to disk once at the end.
+    """
+    if not alerts:
+        return []
+    cache = cache or IntelCache()
+    if source is not None and hasattr(source, "prefetch"):
+        windows = [_alert_window(a) for a in alerts]
+        source.prefetch({a["src_ip"] for a in alerts}, min(w[0] for w in windows), max(w[1] for w in windows))
+    if with_intel:
+        prefetch_intel((a["src_ip"] for a in alerts), cache)
+    contexts = [enrich(a, source, with_intel=with_intel, cache=cache, payload_dir=payload_dir) for a in alerts]
+    cache.flush()
+    return contexts

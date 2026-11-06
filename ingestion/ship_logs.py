@@ -29,6 +29,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from ingestion.health import write_heartbeat
 from ingestion.parsers.cowrie_parser import parse_line
 
 log = logging.getLogger("ship_logs")
@@ -159,12 +160,14 @@ class Shipper:
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    def follow(self, interval: float) -> None:
+    def follow(self, interval: float, heartbeat: str | None = None) -> None:
         while not self.stopping:
             try:
-                self.run_once()
-            except Exception:
+                sent = self.run_once()
+                write_heartbeat(heartbeat, ok=True, shipped=sent, offset=self.checkpoint.offset)
+            except Exception as exc:
                 log.exception("Shipping pass failed; will retry")
+                write_heartbeat(heartbeat, ok=False, error=str(exc)[:300])
             for _ in range(int(interval * 10)):
                 if self.stopping:
                     break
@@ -183,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", default=os.getenv("SHIPPER_DRY_RUN", "0") == "1",
                         help="append rows to --dry-run-out instead of Azure (env SHIPPER_DRY_RUN=1)")
     parser.add_argument("--dry-run-out", default=os.getenv("SHIPPER_DRY_RUN_OUT", "data/processed/cowrie_rows.jsonl"))
+    parser.add_argument("--heartbeat", default=os.getenv("SHIPPER_HEARTBEAT"),
+                        help="write a JSON heartbeat here after every pass (read by python -m ingestion.health)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -218,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Done: %d events", total)
     else:
         log.info("Following %s", args.log_file)
-        shipper.follow(args.interval)
+        shipper.follow(args.interval, args.heartbeat)
     return 0
 
 

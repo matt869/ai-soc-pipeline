@@ -39,8 +39,8 @@ class DailyBudget:
     def allow(self) -> bool:
         return self.spent() < self.limit
 
-    def record(self, usage: dict[str, Any] | None, model: str | None) -> float:
-        usd = cost_usd(usage, model)
+    def record(self, usage: dict[str, Any] | None, model: str | None, batch: bool = False) -> float:
+        usd = cost_usd(usage, model, batch)
         day = self.clock()
         with self._lock:
             if self.store is not None:
