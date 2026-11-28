@@ -30,6 +30,24 @@ COMMANDS = [
     "exit",
 ]
 
+SAFE_COMMANDS = [
+    "uname -a",
+    "nproc",
+    "whoami",
+    "pwd",
+    "id",
+    "exit",
+]
+
+
+def build_commands(safe_only: bool, payload_url: str | None) -> list[str]:
+    if safe_only and payload_url:
+        raise ValueError("--payload-url cannot be used with --safe-only")
+    commands = list(SAFE_COMMANDS if safe_only else COMMANDS)
+    if payload_url:
+        commands.insert(-1, f"cd /tmp; wget {payload_url} -O probe.bin; chmod +x probe.bin")
+    return commands
+
 
 def attempt(host: str, port: int, user: str, password: str):
     import paramiko
@@ -98,12 +116,15 @@ def main() -> int:
     parser.add_argument("--payload-url", help="also fetch this URL from inside the honeypot to test payload capture. Serve a "
                              "harmless file from a PUBLIC address you control: Cowrie's wget refuses private and "
                              "local addresses so attackers can't use the sensor to reach your network")
+    parser.add_argument("--safe-only", action="store_true",
+                        help="run only local login and harmless reconnaissance commands; no download commands")
     parser.add_argument("--telnet-port", type=int, help="also log in over Telnet on this port (e.g. 2323) and run "
                                                          "a Mirai-style busybox probe")
     args = parser.parse_args()
-    commands = list(COMMANDS)
-    if args.payload_url:
-        commands.insert(-1, f"cd /tmp; wget {args.payload_url} -O probe.bin; chmod +x probe.bin")
+    try:
+        commands = build_commands(args.safe_only, args.payload_url)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     for i in range(args.failures):
         assert attempt(args.host, args.port, "root", f"wrong-{i}") is None, "honeypot accepted a wrong password?"

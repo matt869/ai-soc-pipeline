@@ -54,13 +54,19 @@ python -m detections.navigator                               # ATT&CK Navigator 
 
 ### Run the real sensor locally
 
-```bash
-HONEYPOT_PORT=2222 HONEYPOT_TELNET_PORT=2323 SHIPPER_DRY_RUN=1 docker compose -f honeypot/docker-compose.yml up -d --build
-python -m honeypot.smoke_test --port 2222 --telnet-port 2323   # scripted SSH + Telnet intrusion against your own sensor
-docker compose -f honeypot/docker-compose.yml cp shipper:/state/cowrie_rows.jsonl data/processed/live_rows.jsonl
-python -m detections.local_rules data/processed/live_rows.jsonl
+```powershell
+$env:HONEYPOT_BIND_IP = "127.0.0.1"
+$env:HONEYPOT_PORT = "2222"
+$env:HONEYPOT_TELNET_PORT = "2323"
+$env:SHIPPER_DRY_RUN = "1"
+docker compose -f honeypot/docker-compose.yml up -d --build
+python -m triage.live_dashboard                             # UI: http://127.0.0.1:18765
+# In a second terminal:
+python -m honeypot.smoke_test --port 2222 --safe-only      # localhost-only activity
 docker compose -f honeypot/docker-compose.yml down
 ```
+
+![Local live dashboard demo with source IPs and credentials redacted](docs/live-dashboard-demo.png)
 
 ## Full deployment (Azure)
 

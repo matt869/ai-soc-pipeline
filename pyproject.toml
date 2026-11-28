@@ -27,6 +27,7 @@ ignore = [
 "detections/local_rules.py" = ["S108"]
 # Embedded CSS/HTML template.
 "triage/report.py" = ["E501"]
+"triage/live_dashboard.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

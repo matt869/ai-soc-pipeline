@@ -32,17 +32,26 @@ Cowrie_CL | summarize count() by eventid
 
 ## Run locally
 
-```bash
-HONEYPOT_PORT=2222 HONEYPOT_TELNET_PORT=2323 SHIPPER_DRY_RUN=1 docker compose -f honeypot/docker-compose.yml up --build
-ssh -p 2222 root@localhost          # password: admin123
-telnet localhost 2323               # same credentials
-docker compose -f honeypot/docker-compose.yml exec shipper tail -f /state/cowrie_rows.jsonl
+```powershell
+$env:HONEYPOT_BIND_IP = "127.0.0.1"
+$env:HONEYPOT_PORT = "2222"
+$env:HONEYPOT_TELNET_PORT = "2323"
+$env:SHIPPER_DRY_RUN = "1"
+docker compose -f honeypot/docker-compose.yml up -d --build
+python -m triage.live_dashboard
 ```
 
-Or let the smoke test play attacker (6 failed passwords, login, recon, a payload fetch from a non-routable TEST-NET address, chmod in /tmp, an SSH-key plant), then run the detections over what the shipper wrote:
+Open `http://127.0.0.1:18765` in a browser. The UI refreshes live events and detections and redacts source IPs and credential fields. In a second terminal, generate Cowrie events from this PC only:
+
+```powershell
+python -m honeypot.smoke_test --port 2222 --safe-only
+```
+
+The dashboard reads Cowrie's local log through Docker and refreshes the event and detection lists. `--safe-only` sends login attempts and harmless reconnaissance commands to the localhost-bound sensor; it omits download commands. The shipper is in dry-run mode, so it does not send records to Azure. Stop the dashboard with `Ctrl+C` and stop the containers with `docker compose -f honeypot/docker-compose.yml down`.
+
+For the fuller smoke test (which includes simulated download and persistence command strings), run:
 
 ```bash
-pip install paramiko
 python -m honeypot.smoke_test --port 2222 --telnet-port 2323
 docker compose -f honeypot/docker-compose.yml cp shipper:/state/cowrie_rows.jsonl data/processed/live_rows.jsonl
 python -m detections.local_rules data/processed/live_rows.jsonl    # expect rules 02, 03, 04, 05, 06, 08
@@ -52,7 +61,7 @@ With Docker Desktop (Windows/macOS), connections from your own machine show up a
 
 `docker ps` shows each service's health. Cowrie is checked on both listeners. The shipper and triage job write heartbeat files, and are healthy only if their last *successful* pass is recent (`docker compose exec shipper python -m ingestion.health /state/heartbeat.json`).
 
-Stop the stack when you're done (`docker compose ... down`). It listens on all interfaces.
+For deployment, set `HONEYPOT_BIND_IP=0.0.0.0` or leave it unset; for local testing, use `127.0.0.1` as above.
 
 Cowrie's fake `wget`/`curl` refuse private and local addresses, so the sensor can't be used to reach your network. As a result, payload capture can't be tested against a server on your own machine.
 

@@ -17,9 +17,9 @@ services:
     image: cowrie/cowrie:latest
     restart: unless-stopped
     ports:
-      # Docker publishes ports with iptables DNAT, so Cowrie sees the attacker's real source IP.
-      - "${HONEYPOT_PORT:-22}:2222"
-      - "${HONEYPOT_TELNET_PORT:-23}:2223"
+      # Set HONEYPOT_BIND_IP=127.0.0.1 for local-only testing.
+      - "${HONEYPOT_BIND_IP:-0.0.0.0}:${HONEYPOT_PORT:-22}:2222"
+      - "${HONEYPOT_BIND_IP:-0.0.0.0}:${HONEYPOT_TELNET_PORT:-23}:2223"
     volumes:
       - ./cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
       - ./userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
