@@ -38,6 +38,11 @@ h2{font-size:17px;margin:0 0 10px}.list{display:flex;flex-direction:column;gap:8
 .sev{font-size:11px;font-weight:800;letter-spacing:.07em;color:var(--high)}.sev.medium{color:var(--medium)}
 .detail{margin-top:7px;white-space:pre-wrap;overflow-wrap:anywhere;color:#c5d5e8;font:12px/1.45 ui-monospace,Consolas,monospace}
 .empty{color:var(--muted);padding:24px;text-align:center;border:1px dashed var(--line);border-radius:10px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.control{display:grid;flex:1;gap:4px;min-width:170px;color:var(--muted);font-size:12px}
+input,select,button{border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;padding:8px 10px}
+button{cursor:pointer}.toolbar{display:flex;justify-content:flex-end;margin:12px 0}.meta.summary{margin:0 0 8px}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button:disabled{cursor:not-allowed;opacity:.55}
 </style></head><body><main>
 <div class="head"><span class="tag">LOCAL SENSOR · LOOPBACK ONLY</span><span id="status" class="state">Connecting to Cowrie…</span></div>
 <h1>Live honeypot activity</h1><p class="sub">Read-only local view. Source IPs are redacted; no Azure or AI triage connection.</p>
@@ -45,22 +50,51 @@ h2{font-size:17px;margin:0 0 10px}.list{display:flex;flex-direction:column;gap:8
 <div class="stat"><b id="alert-count">0</b><span>local detections</span></div>
 <div class="stat"><b id="source-count">0</b><span>unique sources (IP hidden)</span></div>
 <div class="stat"><b id="updated">-</b><span>last refresh</span></div></div>
-<div class="grid"><section><h2>Detections</h2><div id="alerts" class="list"><div class="empty">Waiting for Cowrie events…</div></div></section>
-<section><h2>Recent events</h2><div id="events" class="list"><div class="empty">Waiting for Cowrie events…</div></div></section></div>
+<div class="toolbar"><button id="download-state" type="button" disabled>Download redacted JSON</button></div>
+<div class="grid"><section><h2>Detections</h2>
+<div class="filters"><label class="control">Search detections<input id="alert-search" type="search" placeholder="Rule, tactic, or evidence"></label>
+<label class="control">Severity<select id="alert-severity"><option value="">All severities</option></select></label></div>
+<div id="alert-summary" class="meta summary"></div><div id="alerts" class="list"><div class="empty">Waiting for Cowrie events…</div></div></section>
+<section><h2>Recent events</h2>
+<div class="filters"><label class="control">Search events<input id="event-search" type="search" placeholder="Event, user, command"></label>
+<label class="control">Event type<select id="event-type"><option value="">All event types</option></select></label></div>
+<div id="event-summary" class="meta summary"></div><div id="events" class="list"><div class="empty">Waiting for Cowrie events…</div></div></section></div>
 </main><script>
 const alertsBox=document.getElementById('alerts'),eventsBox=document.getElementById('events');
+const alertSearch=document.getElementById('alert-search'),alertSeverity=document.getElementById('alert-severity');
+const eventSearch=document.getElementById('event-search'),eventType=document.getElementById('event-type');
+const downloadButton=document.getElementById('download-state');let latestState=null,lastRenderedState=null;
 function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
 function card(title,ip,time,detail,sev){const c=node('article','card'),r=node('div','row'),left=node('span','title',title);
 const source=node('span','ip',ip||'unknown');r.append(left,source);c.append(r,node('div','meta',time||''));if(sev)c.append(node('div','sev'+(sev==='Medium'?' medium':''),sev));
 if(detail)c.append(node('div','detail',detail));return c}
-function render(box,items,makeCard){box.replaceChildren();if(!items.length){box.append(node('div','empty','Waiting for Cowrie events…'));return}
+function render(box,items,makeCard,emptyText){box.replaceChildren();if(!items.length){box.append(node('div','empty',emptyText));return}
 for(const item of items)box.append(makeCard(item))}
+function setOptions(select,label,values){const selected=select.value,unique=[...new Set(values)].sort();
+select.replaceChildren();const all=node('option','',label);all.value='';select.append(all);
+for(const value of unique){const option=node('option','',value);option.value=value;select.append(option)}
+select.value=unique.includes(selected)?selected:''}
+function matchesSearch(item,query){return !query||JSON.stringify(item).toLowerCase().includes(query.trim().toLowerCase())}
+function renderState(state){
+setOptions(alertSeverity,'All severities',state.alerts.map(alert=>alert.rule_severity).filter(Boolean));
+setOptions(eventType,'All event types',state.events.map(event=>event.eventid).filter(Boolean));
+const alerts=state.alerts.filter(alert=>(!alertSeverity.value||alert.rule_severity===alertSeverity.value)&&matchesSearch(alert,alertSearch.value));
+const events=state.events.filter(event=>(!eventType.value||event.eventid===eventType.value)&&matchesSearch(event,eventSearch.value));
+document.getElementById('alert-summary').textContent='Showing '+alerts.length+' of '+state.alerts.length+' recent detections';
+document.getElementById('event-summary').textContent='Showing '+events.length+' of '+state.events.length+' recent events';
+render(alertsBox,alerts,a=>card(a.rule_name,a.src_ip,a.first_seen,a.evidence?JSON.stringify(a.evidence,null,2):'',a.rule_severity),'No detections match these filters.');
+render(eventsBox,events,e=>card(e.eventid,e.src_ip,e.time,[e.username?'user: '+e.username:'',e.detail||''].filter(Boolean).join('\\n')),'No events match these filters.')}
+function downloadState(){if(latestState)location.href='/download.json'}
+for(const control of [alertSearch,eventSearch])control.addEventListener('input',()=>{if(latestState)renderState(latestState)});
+for(const control of [alertSeverity,eventType])control.addEventListener('change',()=>{if(latestState)renderState(latestState)});
+downloadButton.addEventListener('click',downloadState);
 async function refresh(){const status=document.getElementById('status');try{const response=await fetch('/api/state',{cache:'no-store'});const state=await response.json();
 if(!response.ok)throw new Error(state.error||'Dashboard API unavailable');status.className='state';status.textContent='Connected · localhost';
 document.getElementById('event-count').textContent=state.event_count;document.getElementById('alert-count').textContent=state.alert_count;
 document.getElementById('source-count').textContent=state.source_count;document.getElementById('updated').textContent=new Date(state.updated_at).toISOString().slice(11,19)+' UTC';
-render(alertsBox,state.alerts,a=>card(a.rule_name,a.src_ip,a.first_seen,a.evidence?JSON.stringify(a.evidence,null,2):'',a.rule_severity));
-render(eventsBox,state.events,e=>card(e.eventid,e.src_ip,e.time,[e.username?'user: '+e.username:'',e.detail||''].filter(Boolean).join('\\n')))}
+latestState=state;downloadButton.disabled=false;
+const renderedState=JSON.stringify({...state,updated_at:null});
+if(renderedState!==lastRenderedState){lastRenderedState=renderedState;renderState(state)}}
 catch(error){status.className='state error';status.textContent='Waiting for sensor · '+error.message}}
 refresh();setInterval(refresh,1500);
 </script></body></html>"""
@@ -143,13 +177,21 @@ def read_cowrie_log(compose_file: Path) -> str:
 
 def make_handler(compose_file: Path) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
-        def _send(self, status: int, content_type: str, body: bytes) -> None:
+        def _send(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -162,7 +204,7 @@ def make_handler(compose_file: Path) -> type[BaseHTTPRequestHandler]:
             if route == "/":
                 self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
                 return
-            if route != "/api/state":
+            if route not in {"/api/state", "/download.json"}:
                 self._send(404, "text/plain; charset=utf-8", b"Not found")
                 return
             try:
@@ -171,7 +213,15 @@ def make_handler(compose_file: Path) -> type[BaseHTTPRequestHandler]:
                 body = json.dumps({"error": str(exc)}).encode("utf-8")
                 self._send(503, "application/json; charset=utf-8", body)
                 return
-            self._send(200, "application/json; charset=utf-8", json.dumps(state).encode("utf-8"))
+            headers = {}
+            if route == "/download.json":
+                headers["Content-Disposition"] = 'attachment; filename="honeypot-dashboard-redacted.json"'
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(state).encode("utf-8"),
+                headers,
+            )
 
         def log_message(self, format: str, *args: Any) -> None:
             return

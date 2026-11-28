@@ -1,7 +1,12 @@
 import json
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.request import urlopen
 
 import pytest
 
+import triage.live_dashboard as live_dashboard
 from honeypot.smoke_test import build_commands
 from triage.live_dashboard import build_state
 
@@ -69,3 +74,30 @@ def test_build_state_redacts_passwords_from_alert_evidence():
 
     assert success_alert["evidence"]["Password"] == "[redacted]"
     assert "admin123" not in json.dumps(state)
+
+
+def test_download_route_returns_redacted_json(monkeypatch):
+    raw_log = json.dumps({
+        "eventid": "cowrie.command.input",
+        "timestamp": "2026-09-01T10:00:00Z",
+        "src_ip": "203.0.113.8",
+        "session": "local-demo",
+        "input": "whoami",
+    })
+    monkeypatch.setattr(live_dashboard, "read_cowrie_log", lambda _: raw_log)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), live_dashboard.make_handler(Path("compose.yml")))
+    worker = Thread(target=server.serve_forever)
+    worker.start()
+
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/download.json", timeout=5) as response:
+            exported = response.read().decode("utf-8")
+            assert response.headers["Content-Disposition"] == (
+                'attachment; filename="honeypot-dashboard-redacted.json"'
+            )
+        assert "203.0.113.8" not in exported
+        assert json.loads(exported)["events"][0]["src_ip"] == "redacted"
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()

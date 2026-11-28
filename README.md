@@ -24,9 +24,9 @@ Developer shortcuts are in the [Makefile](Makefile) (`make help`); report securi
 | [ingestion/](ingestion/) | Cowrie JSON parser and the log shipper (Logs Ingestion API, checkpointed) |
 | [siem/](siem/) | Table schema, DCE/DCR template, `deploy.ps1`, workbook, playbook notes, sample data |
 | [detections/](detections/) | 13 scheduled KQL rules with Sigma equivalents, 7 hunting queries (incl. honeypot IOCs in production logs), Python mirror of the rules, ATT&CK mapping and Navigator layer |
-| [triage/](triage/) | Enrichment (activity, assets, intel, captured-payload analysis), campaign correlation, the Claude triage agent, daily budget cap, SQLite store, Sentinel write-back, Teams/Slack escalation alerts, analyst feedback loop, IOC export, HTML report |
+| [triage/](triage/) | Enrichment (activity, assets, intel, captured-payload analysis), campaign correlation, the Claude triage agent, daily budget cap, SQLite store, Sentinel write-back, Teams/Slack escalation alerts, analyst feedback loop, IOC export, HTML report, local live dashboard |
 | [evaluation/](evaluation/) | Labelled alerts built from simulator ground truth, a prompt-injection test set, and scoring against a rule-only baseline |
-| [tests/](tests/) | 107 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics, batch API, health checks, optimized-path equivalence |
+| [tests/](tests/) | 111 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics, batch API, health checks, optimized-path equivalence, dashboard privacy and export |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Ruff, tests, Navigator-layer freshness, an offline pipeline run, PowerShell parsing and template validation on every push |
 
 ## Quick start (offline, no Azure needed)
@@ -67,6 +67,8 @@ docker compose -f honeypot/docker-compose.yml down
 ```
 
 ![Local live dashboard demo with source IPs and credentials redacted](docs/live-dashboard-demo.png)
+
+The local dashboard can search detections and events, filter by severity or event type, and download a sanitized JSON snapshot. It reads the local Cowrie log only; it does not connect to a cloud API or AI service.
 
 ## Full deployment (Azure)
 
