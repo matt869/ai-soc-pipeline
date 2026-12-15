@@ -23,10 +23,10 @@ Developer shortcuts are in the [Makefile](Makefile) (`make help`); report securi
 | [honeypot/](honeypot/) | Cowrie Docker setup, hardened config, Azure VM deploy, attack simulator |
 | [ingestion/](ingestion/) | Cowrie JSON parser and the log shipper (Logs Ingestion API, checkpointed) |
 | [siem/](siem/) | Table schema, DCE/DCR template, `deploy.ps1`, workbook, playbook notes, sample data |
-| [detections/](detections/) | 13 scheduled KQL rules with Sigma equivalents, 7 hunting queries (incl. honeypot IOCs in production logs), Python mirror of the rules, ATT&CK mapping and Navigator layer |
-| [triage/](triage/) | Enrichment (activity, assets, intel, captured-payload analysis), campaign correlation, the Claude triage agent, daily budget cap, SQLite store, Sentinel write-back, Teams/Slack escalation alerts, analyst feedback loop, IOC export, HTML report, local live dashboard |
+| [detections/](detections/) | 15 scheduled KQL rules with Sigma equivalents, 8 hunting queries (incl. honeypot IOCs in production logs), Python mirror of the rules, ATT&CK mapping and Navigator layer |
+| [triage/](triage/) | Enrichment (activity, assets, intel, captured-payload analysis), campaign correlation, multi-provider LLM triage agent (Claude / Gemini), daily budget cap, SQLite store, Sentinel write-back, Teams/Slack escalation alerts, analyst feedback loop, IOC export, HTML report, local live dashboard |
 | [evaluation/](evaluation/) | Labelled alerts built from simulator ground truth, a prompt-injection test set, and scoring against a rule-only baseline |
-| [tests/](tests/) | 111 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics, batch API, health checks, optimized-path equivalence, dashboard privacy and export |
+| [tests/](tests/) | 120 tests: parser, schema consistency, rules, Sigma/KQL sync, shipper, enrichment, payloads, IOCs, correlation, agent, budget, store, write-back, notifications, feedback, report, metrics, batch API, health checks, optimized-path equivalence, dashboard privacy and export |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Ruff, tests, Navigator-layer freshness, an offline pipeline run, PowerShell parsing and template validation on every push |
 
 ## Quick start (offline, no Azure needed)
@@ -34,13 +34,14 @@ Developer shortcuts are in the [Makefile](Makefile) (`make help`); report securi
 ```bash
 python -m venv .venv && .venv/Scripts/activate      # source .venv/bin/activate on Linux/macOS
 pip install -r requirements.txt
-cp .env.example .env                               # add ANTHROPIC_API_KEY for the triage steps
+cp .env.example .env                               # add the API key for your selected triage provider
 
 python -m pytest -q                                          # tests
 python -m honeypot.simulate_attacks                          # synthetic Cowrie log + ground truth
 python -m detections.local_rules data/raw/cowrie_simulated.json -o data/processed/alerts.jsonl
 python -m triage.triage_agent --events data/raw/cowrie_simulated.json --limit 1 --dry-run   # inspect a request
-python -m triage.triage_agent --events data/raw/cowrie_simulated.json                       # 71 alerts in 20 cases
+python -m triage.triage_agent --events data/raw/cowrie_simulated.json                       # 74 alerts in 22 cases
+python -m triage.live_dashboard --log-file data/raw/cowrie_simulated.json                   # preview local dashboard offline
 python -m triage.report                                      # analyst queue -> data/processed/triage_report.html
 python -m triage.iocs --events data/raw/cowrie_simulated.json   # IOCs -> CSV + STIX 2.1
 python -m evaluation.evaluate                                # LLM vs baseline -> evaluation/results/report.md
@@ -68,7 +69,7 @@ docker compose -f honeypot/docker-compose.yml down
 
 ![Local live dashboard demo with source IPs and credentials redacted](docs/live-dashboard-demo.png)
 
-The local dashboard can search detections and events, filter by severity or event type, and download a sanitized JSON snapshot. It reads the local Cowrie log only; it does not connect to a cloud API or AI service.
+The local dashboard can search detections and events, filter by severity, ATT&CK tactic, or event type, pause/resume live updates, and download a sanitized JSON snapshot (or replay a local Cowrie JSON log offline with `--log-file`). It reads the local Cowrie log only; it does not connect to a cloud API or AI service.
 
 ## Full deployment (Azure)
 
@@ -109,7 +110,7 @@ See [honeypot/README.md](honeypot/README.md) for operating the sensor safely, an
 
 ## Configuration
 
-All settings live in `.env` ([.env.example](.env.example)). In Docker, all three services have health checks: Cowrie on both listeners, and the shipper and triage job through heartbeat files that only count *successful* passes (`python -m ingestion.health`). The triage agent defaults to `claude-opus-5-5` at effort `medium`, with server-side refusal fallbacks enabled (`TRIAGE_FALLBACKS=default`). `TRIAGE_DAILY_BUDGET_USD` caps estimated API spend per UTC day. Once it's reached, alerts wait for the next day and show up as needing manual review. Threat-intel lookups (AbuseIPDB, GreyNoise, and MalwareBazaar/VirusTotal for payload hashes) run only when their keys are set.
+All settings live in `.env` ([.env.example](.env.example)). The triage provider defaults to Anthropic (`claude-opus-5-5`, effort `medium`, `TRIAGE_FALLBACKS=default`); Google Gemini is also supported via `TRIAGE_PROVIDER=gemini`, `GEMINI_API_KEY`, and `TRIAGE_MODEL` (for example `gemini-2.5-pro`), or on the CLI with `--provider gemini --model gemini-2.5-pro`. `--batch` is currently Anthropic-only. In Docker, all three services have health checks: Cowrie on both listeners, and the shipper and triage job through heartbeat files that only count *successful* passes (`python -m ingestion.health`). `TRIAGE_DAILY_BUDGET_USD` caps estimated API spend per UTC day across both providers. Once it's reached, alerts wait for the next day and show up as needing manual review. Threat-intel lookups (AbuseIPDB, GreyNoise, and MalwareBazaar/VirusTotal for payload hashes) run only when their keys are set.
 
 ## Requirements
 

@@ -104,3 +104,109 @@ def test_fallbacks_can_be_disabled():
     agent, client = make_agent(fake_response(json.dumps(VERDICT)), fallbacks=False)
     agent.triage(ALERT, {})
     assert "fallbacks" not in client.calls[0] and "betas" not in client.calls[0]
+
+
+def test_gemini_request_and_verdict(monkeypatch):
+    import requests
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    captured = {}
+
+    class Response:
+        ok = True
+        status_code = 200
+        headers = {"x-goog-request-id": "request-1"}
+
+        def json(self):
+            return {
+                "modelVersion": "gemini-test",
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(VERDICT)}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "candidatesTokenCount": 30,
+                    "thoughtsTokenCount": 10,
+                },
+            }
+
+    def fake_post(url, **kwargs):
+        captured.update(url=url, **kwargs)
+        return Response()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    agent = TriageAgent(provider="gemini", model="gemini-test", system_prompt="SYSTEM")
+    result = agent.triage(ALERT, {"ip": {}})
+
+    assert result["triage"]["verdict"] == "malicious"
+    assert result["model_served"] == "gemini-test"
+    assert result["usage"]["output_tokens"] == 40
+    assert captured["headers"]["x-goog-api-key"] == "test-key"
+    assert captured["json"]["systemInstruction"]["parts"][0]["text"] == "SYSTEM"
+    schema = captured["json"]["generationConfig"]["responseSchema"]
+    assert schema["type"] == "OBJECT"
+    assert "additionalProperties" not in schema
+
+
+def test_gemini_requires_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    agent = TriageAgent(provider="gemini", system_prompt="SYSTEM")
+    result = agent.triage(ALERT, {})
+    assert result["triage"] is None
+    assert result["error"] == "GEMINI_API_KEY is required when TRIAGE_PROVIDER=gemini"
+
+
+def test_gemini_retries_transient_error_and_tracks_cached_tokens(monkeypatch):
+    import requests
+
+    import triage.triage_agent as ta
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("TRIAGE_MODEL", "claude-opus-5-5")  # cross-provider env model falls back cleanly
+    monkeypatch.setattr(ta.time, "sleep", lambda _: None)
+    attempts = {"count": 0}
+
+    class TransientResponse:
+        ok = False
+        status_code = 503
+        reason = "Service Unavailable"
+        headers = {}
+
+        def json(self):
+            return {"error": {"message": "temporarily overloaded"}}
+
+    class SuccessResponse:
+        ok = True
+        status_code = 200
+        headers = {"x-goog-request-id": "req-retry"}
+
+        def json(self):
+            return {
+                "modelVersion": "gemini-2.5-pro-001",
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(VERDICT)}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "cachedContentTokenCount": 600,
+                    "candidatesTokenCount": 120,
+                    "thoughtsTokenCount": 30,
+                },
+            }
+
+    def fake_post(url, **kwargs):
+        attempts["count"] += 1
+        return TransientResponse() if attempts["count"] == 1 else SuccessResponse()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    agent = TriageAgent(provider="gemini", system_prompt="SYSTEM")
+    assert agent.model == "gemini-2.5-pro"
+    result = agent.triage(ALERT, {"ip": {}})
+    assert attempts["count"] == 2
+    assert result["triage"]["verdict"] == "malicious"
+    assert result["usage"]["input_tokens"] == 400
+    assert result["usage"]["cache_read_input_tokens"] == 600
+    assert result["usage"]["output_tokens"] == 150
+    assert isinstance(result["latency_ms"], int)

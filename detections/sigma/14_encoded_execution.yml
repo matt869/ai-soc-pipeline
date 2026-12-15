@@ -1,0 +1,32 @@
+title: Encoded command execution
+id: 4c8e2a1f-6b3d-5e9a-8c1f-2d4e6a8b0c2e
+status: experimental
+description: A session decoded an inline base64 or hex payload (base64 -d, openssl enc, xxd -r) to hide the executed command text from keyword rules. Mirrors detections/kql/14_encoded_execution.kql.
+author: matt869
+date: 2026-12-15
+tags:
+    - attack.defense-evasion
+    - attack.execution
+    - attack.t1027
+    - attack.t1140
+    - attack.t1059.004
+logsource:
+    product: cowrie
+    service: ssh
+detection:
+    selection_event:
+        eventid: cowrie.command.input
+    selection_decode:
+        input|contains:
+            - base64 -d
+            - base64 --decode
+            - openssl enc
+            - xxd -r
+    condition: all of selection_*
+fields:
+    - src_ip
+    - session
+    - input
+falsepositives:
+    - Unlikely on a honeypot
+level: high

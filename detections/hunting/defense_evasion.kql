@@ -1,0 +1,12 @@
+// Defense-evasion and anti-forensics commands across sessions (T1562, T1070, T1222)
+Cowrie_CL
+| where eventid == "cowrie.command.input"
+| where input contains "ufw disable" or input contains "iptables -F" or input contains "iptables --flush"
+   or input contains "firewalld" or input contains "setenforce 0" or input contains "apparmor"
+   or input contains "chattr " or input contains "auditctl" or input contains "ln -sf /dev/null"
+| summarize Commands = make_set(input, 25),
+            Sessions = dcount(session),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated)
+    by src_ip
+| sort by LastSeen desc

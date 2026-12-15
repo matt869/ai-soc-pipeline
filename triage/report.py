@@ -1,8 +1,9 @@
 """Render triage results as a self-contained HTML analyst queue.
 
 One card per case (or per alert in --mode alert runs), sorted so what needs a
-human comes first. Search and verdict filters run client-side, and the file has
-no external dependencies, so it can be attached to a ticket or opened offline.
+human comes first. Search, verdict, and severity filters run client-side, and
+the file has no external dependencies, so it can be attached to a ticket or
+opened offline.
 
     python -m triage.report                                   # from the SQLite store (data/soc.db)
     python -m triage.report --results data/processed/triage_results.jsonl -o data/processed/report.html
@@ -13,10 +14,13 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import statistics
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from triage.pricing import cost_usd
 
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 
@@ -96,12 +100,25 @@ def render_case(case: dict[str, Any]) -> str:
         f"<tr><td>{_e(a['first_seen'][:19].replace('T', ' '))}</td><td>{_e(a['rule_name'])}</td>"
         f"<td>{_e(a['src_ip'])}</td><td><code>{_e(json.dumps(a.get('evidence', {}))[:300])}</code></td></tr>"
         for a in case["alerts"])
-    search = " ".join([case["id"], *case["ips"], *case["rules"], t["summary"] if t else ""]).lower()
+    techniques = " ".join(x["id"] for x in (t.get("attack_techniques") or [])) if t else ""
+    search = " ".join([case["id"], *case["ips"], *case["rules"], techniques, t["summary"] if t else ""]).lower()
+    export_payload = json.dumps({
+        "case_id": case["id"],
+        "verdict": verdict,
+        "severity": severity,
+        "escalate": bool(t and t["escalate"]),
+        "ips": case["ips"],
+        "rules": case["rules"],
+        "first_seen": case["first_seen"],
+        "alert_count": len(case["alerts"]),
+        "summary": t["summary"] if t else (case["error"] or "not triaged"),
+        "model": case["model"],
+    }, separators=(",", ":"))
     meta = f'{len(case["alerts"])} alert(s) · {len(case["ips"])} source(s) · {_e(case["first_seen"][:16].replace("T", " "))} UTC'
     if case["writeback"]:
         meta += " · Sentinel: " + _e(", ".join(case["writeback"]))
     return f"""
-<details class="case" data-flag="{flag}" data-sev="{_e(severity)}" data-search="{_e(search)}">
+<details class="case" data-flag="{flag}" data-sev="{_e(severity)}" data-search="{_e(search)}" data-export="{_e(export_payload)}">
  <summary>
   <div class="row1">{head}<span class="ips">{_e(", ".join(case["ips"][:4]))}{" +" + str(len(case["ips"]) - 4) if len(case["ips"]) > 4 else ""}</span></div>
   <div class="rules">{_e(" · ".join(case["rules"]))}</div>
@@ -126,9 +143,10 @@ main{max-width:1100px;margin:0 auto;padding:24px 16px 64px}h1{font-size:22px;mar
 .stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .stat b{display:block;font-size:24px;font-variant-numeric:tabular-nums}.stat span{color:var(--muted);font-size:13px}
 .bar{display:flex;height:10px;border-radius:5px;overflow:hidden;margin:0 0 18px;background:var(--chip)}
-.bar i{display:block}.controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
-.controls button{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:5px 12px;cursor:pointer;font:inherit;font-size:13px}
+.bar i{display:block}.controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;align-items:center}
+.controls button,.controls select{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:5px 12px;cursor:pointer;font:inherit;font-size:13px}
 .controls button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.controls button.util{border-radius:8px}
 .controls input{flex:1;min-width:180px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:6px 10px;font:inherit}
 .case{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:10px}
 .case summary{list-style:none;cursor:pointer;padding:12px 14px}.case summary::-webkit-details-marker{display:none}
@@ -147,14 +165,42 @@ td code{font-size:12px;word-break:break-all}.empty{color:var(--muted);text-align
 """
 
 JS = """
-const cards=[...document.querySelectorAll('.case')];let flag='all';
-function apply(){const q=document.getElementById('q').value.toLowerCase();let n=0;
- cards.forEach(c=>{const ok=(flag==='all'||c.dataset.flag===flag)&&(!q||c.dataset.search.includes(q));c.hidden=!ok;n+=ok});
+const cards=[...document.querySelectorAll('.case')],sevSel=document.getElementById('sev'),qIn=document.getElementById('q');
+let flag='all',expanded=false;
+function visibleCards(){return cards.filter(c=>!c.hidden)}
+function apply(){const q=qIn.value.toLowerCase(),sv=sevSel.value;let n=0;
+ cards.forEach(c=>{const ok=(flag==='all'||c.dataset.flag===flag)&&(!sv||c.dataset.sev===sv)&&(!q||c.dataset.search.includes(q));c.hidden=!ok;n+=ok});
  document.getElementById('none').hidden=n>0}
-document.querySelectorAll('.controls button').forEach(b=>b.onclick=()=>{flag=b.dataset.f;
- document.querySelectorAll('.controls button').forEach(x=>x.classList.toggle('on',x===b));apply()});
-document.getElementById('q').oninput=apply;
+document.querySelectorAll('.controls button[data-f]').forEach(b=>b.onclick=()=>{flag=b.dataset.f;
+ document.querySelectorAll('.controls button[data-f]').forEach(x=>x.classList.toggle('on',x===b));apply()});
+sevSel.onchange=apply;qIn.oninput=apply;
+document.getElementById('toggle-all').onclick=e=>{expanded=!expanded;visibleCards().forEach(c=>{c.open=expanded});
+ e.currentTarget.textContent=expanded?'Collapse all':'Expand all'};
+document.getElementById('export-json').onclick=()=>{const items=visibleCards().map(c=>JSON.parse(c.dataset.export));
+ const blob=new Blob([JSON.stringify(items,null,2)],{type:'application/json'}),a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);a.download='triage-queue.json';a.click();URL.revokeObjectURL(a.href)};
+document.addEventListener('keydown',e=>{if(e.key==='/'&&!['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)){e.preventDefault();qIn.focus()}});
 """
+
+
+def _telemetry_note(records: list[dict[str, Any]]) -> str:
+    total_usd = 0.0
+    has_usage = False
+    latencies: list[int] = []
+    for record in records:
+        result = record.get("result") or {}
+        if result.get("usage"):
+            has_usage = True
+            model = result.get("model_served") or result.get("model_requested")
+            total_usd += cost_usd(result["usage"], model, batch=bool(result.get("batch")))
+        if isinstance(result.get("latency_ms"), (int, float)):
+            latencies.append(int(result["latency_ms"]))
+    parts = []
+    if has_usage:
+        parts.append(f"est. spend ${total_usd:.4f}")
+    if latencies:
+        parts.append(f"median latency {int(statistics.median(latencies))} ms")
+    return (" · " + " · ".join(parts)) if parts else ""
 
 
 def render(records: list[dict[str, Any]], title: str = "Honeypot triage queue") -> str:
@@ -178,16 +224,23 @@ def render(records: list[dict[str, Any]], title: str = "Honeypot triage queue") 
     buttons = [("all", f"All {len(cases)}"), ("escalate", f"Escalate {flags['escalate']}"),
                ("closed", f"Hostile, no escalation {flags['closed']}"), ("benign", f"Benign {flags['benign']}"),
                ("error", f"No verdict {flags['error']}")]
+    sev_options = ['<option value="">All severities</option>'] + [
+        f'<option value="{s}">{s.capitalize()} ({sev[s]})</option>' for s in SEV_ORDER if sev[s]
+    ]
     generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    note = _telemetry_note(records)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{_e(title)}</title><style>{CSS}</style></head>
 <body><main>
-<h1>{_e(title)}</h1><p class="sub">Generated {generated}. Verdicts are produced automatically from attacker-controlled data; verify before acting.</p>
+<h1>{_e(title)}</h1><p class="sub">Generated {generated}{_e(note)}. Verdicts are produced automatically from attacker-controlled data; verify before acting.</p>
 <div class="stats">{"".join(f'<div class="stat"><b>{_e(v)}</b><span>{_e(k)}</span></div>' for v, k in stats)}</div>
 <div class="bar" aria-label="cases by severity">{bar}</div>
-<div class="controls">{"".join(f'<button data-f="{f}" class="{"on" if f == "all" else ""}">{_e(label)}</button>' for f, label in buttons)}
-<input id="q" type="search" placeholder="Search IP, rule, case, summary…"></div>
+<div class="controls">{"".join(f'<button type="button" data-f="{f}" class="{"on" if f == "all" else ""}">{_e(label)}</button>' for f, label in buttons)}
+<select id="sev" aria-label="Filter by severity">{"".join(sev_options)}</select>
+<input id="q" type="search" placeholder="Search IP, rule, technique, case, summary… (/)">
+<button id="toggle-all" type="button" class="util">Expand all</button>
+<button id="export-json" type="button" class="util">Export JSON</button></div>
 {"".join(render_case(c) for c in cases)}
 <p id="none" class="empty" hidden>No cases match.</p>
 </main><script>{JS}</script></body></html>

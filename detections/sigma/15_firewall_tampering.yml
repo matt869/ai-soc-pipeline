@@ -1,0 +1,32 @@
+title: Host firewall or security tampering
+id: 7f3a9d2e-1c5b-5a8e-9d4c-6b2f8e1a3c5d
+status: experimental
+description: A session attempted to flush firewall rules or disable host security controls (ufw disable, iptables -F, stopping firewalld, setenforce 0). Mirrors detections/kql/15_firewall_tampering.kql.
+author: matt869
+date: 2026-12-15
+tags:
+    - attack.defense-evasion
+    - attack.t1562.004
+    - attack.t1562.001
+logsource:
+    product: cowrie
+    service: ssh
+detection:
+    selection_event:
+        eventid: cowrie.command.input
+    selection_tamper:
+        input|contains:
+            - ufw disable
+            - iptables -F
+            - iptables --flush
+            - systemctl stop firewalld
+            - service iptables stop
+            - setenforce 0
+    condition: all of selection_*
+fields:
+    - src_ip
+    - session
+    - input
+falsepositives:
+    - Unlikely on a honeypot
+level: high

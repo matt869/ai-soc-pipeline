@@ -1,0 +1,16 @@
+// name: Host firewall or security tampering
+// severity: High
+// tactics: DefenseEvasion
+// techniques: T1562.004, T1562.001
+// frequency: PT10M
+// period: PT10M
+// description: A session attempted to flush firewall rules or disable host security controls (ufw disable, iptables -F, stopping firewalld, setenforce 0).
+Cowrie_CL
+| where eventid == "cowrie.command.input"
+| where input contains "ufw disable" or input contains "iptables -F" or input contains "iptables --flush"
+   or input contains "systemctl stop firewalld" or input contains "service iptables stop"
+   or input contains "setenforce 0"
+| summarize Commands = make_list(input, 25),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated)
+    by src_ip, session

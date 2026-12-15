@@ -5,7 +5,7 @@ PIP    ?= .venv/bin/pip
 
 .DEFAULT_GOAL := help
 
-.PHONY: help setup lint test simulate alerts triage report iocs evaluate evaluate-batch bench navigator clean
+.PHONY: help setup lint test simulate alerts triage report dashboard iocs evaluate evaluate-batch bench navigator clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -31,6 +31,9 @@ triage: ## Run the triage agent over the simulated log
 
 report: ## Render the analyst queue as HTML
 	$(PYTHON) -m triage.report
+
+dashboard: ## Serve the localhost live dashboard over the simulated log
+	$(PYTHON) -m triage.live_dashboard --log-file data/raw/cowrie_simulated.json
 
 iocs: ## Export IOCs to CSV + STIX 2.1
 	$(PYTHON) -m triage.iocs --events data/raw/cowrie_simulated.json

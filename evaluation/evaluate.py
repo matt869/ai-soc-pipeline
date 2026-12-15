@@ -57,10 +57,12 @@ def baseline_predictions(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     }
 
 
-def run_agent(rows: list[dict[str, Any]], workers: int, mode: str, batch: bool = False) -> dict[str, dict[str, Any]]:
+def run_agent(rows: list[dict[str, Any]], workers: int, mode: str, batch: bool = False,
+              provider: str | None = None, model: str | None = None) -> dict[str, dict[str, Any]]:
     from triage.triage_agent import TriageAgent, triage_pairs
 
-    preds = triage_pairs(TriageAgent(), [(r["alert"], r["context"]) for r in rows], mode, workers, batch=batch)
+    agent = TriageAgent(provider=provider, model=model)
+    preds = triage_pairs(agent, [(r["alert"], r["context"]) for r in rows], mode, workers, batch=batch)
     for row in rows:
         result = preds[row["alert_id"]]
         status = result["triage"]["verdict"] if result.get("triage") else f"ERROR {result.get('error')}"
@@ -241,6 +243,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline-only", action="store_true")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--provider", choices=("anthropic", "gemini"),
+                        help="LLM provider override (default: TRIAGE_PROVIDER or anthropic)")
+    parser.add_argument("--model", help="model id override (default: TRIAGE_MODEL or provider default)")
     parser.add_argument("--batch", action="store_true",
                         help="submit through the Message Batches API (50%% cheaper, asynchronous; no server-side fallbacks)")
     parser.add_argument("--mode", choices=("case", "alert"), default="case",
@@ -266,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                     record = json.loads(line)
                     preds[record["alert_id"]] = record
         else:
-            preds = run_agent(rows, args.workers, args.mode, args.batch)
+            preds = run_agent(rows, args.workers, args.mode, args.batch, provider=args.provider, model=args.model)
             predictions_path = results_dir / f"predictions-{args.mode}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.jsonl"
             predictions_path.write_text("".join(json.dumps(p) + "\n" for p in preds.values()), encoding="utf-8")
         agent_metrics = score(rows, preds)

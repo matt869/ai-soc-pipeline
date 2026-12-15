@@ -270,6 +270,23 @@ def reverse_shell(events: list[Event]) -> list[Alert]:
                         [e for e in _commands(events) if _contains_any(e["input"], REVERSE_SHELL_MARKERS)])
 
 
+ENCODED_EXEC_MARKERS = ("base64 -d", "base64 --decode", "openssl enc", "xxd -r")
+
+
+def encoded_execution(events: list[Event]) -> list[Alert]:
+    return _per_session("14_encoded_execution",
+                        [e for e in _commands(events) if _contains_any(e["input"], ENCODED_EXEC_MARKERS)])
+
+
+FIREWALL_TAMPER_MARKERS = ("ufw disable", "iptables -F", "iptables --flush", "systemctl stop firewalld",
+                           "service iptables stop", "setenforce 0")
+
+
+def firewall_tampering(events: list[Event]) -> list[Alert]:
+    return _per_session("15_firewall_tampering",
+                        [e for e in _commands(events) if _contains_any(e["input"], FIREWALL_TAMPER_MARKERS)])
+
+
 RULES: dict[str, Callable[[list[Event]], list[Alert]]] = {
     "01_ssh_bruteforce": ssh_bruteforce,
     "02_download_command": download_command,
@@ -284,6 +301,8 @@ RULES: dict[str, Callable[[list[Event]], list[Alert]]] = {
     "11_password_change": password_change,
     "12_credential_file_access": credential_file_access,
     "13_reverse_shell": reverse_shell,
+    "14_encoded_execution": encoded_execution,
+    "15_firewall_tampering": firewall_tampering,
 }
 
 

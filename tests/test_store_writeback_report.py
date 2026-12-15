@@ -116,3 +116,19 @@ def test_report_escapes_and_orders():
     assert page.count("<script>") == 1 and "&lt;script&gt;" in page
     assert page.index('data-flag="error"') < page.index('data-flag="escalate"') < page.index('data-flag="benign"')
     assert "refused (category: cyber)" in page
+
+
+def test_report_includes_severity_filter_export_and_spend_summary():
+    record = {
+        "alert": ALERT,
+        "result": {
+            **RESULT,
+            "latency_ms": 840,
+            "usage": {"input_tokens": 2000, "output_tokens": 400, "cache_read_input_tokens": 0},
+        },
+    }
+    page = render([record])
+    assert 'id="sev"' in page and 'value="critical"' in page
+    assert 'id="toggle-all"' in page and 'id="export-json"' in page
+    assert "est. spend $0.0160" in page and "median latency 840 ms" in page
+    assert "T1105" in page and page.count("<script>") == 1

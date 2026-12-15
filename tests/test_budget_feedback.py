@@ -19,6 +19,8 @@ VERDICT = {"verdict": "malicious", "severity": "high", "confidence": 0.9, "attac
 
 def test_cost_usd():
     assert cost_usd({"input_tokens": 1_000_000, "output_tokens": 0}, "claude-opus-5-5") == 4.0
+    assert cost_usd({"input_tokens": 1_000_000, "output_tokens": 100_000}, "gemini-2.5-pro") == 2.25
+    assert cost_usd({"input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000}, "gemini-2.5-pro-001") == 1.5625
     # Unknown models are costed at the most expensive known rate.
     assert cost_usd({"output_tokens": 1_000_000}, "some-new-model") == 25.0
     assert cost_usd(None, "claude-opus-5-5") == 0.0

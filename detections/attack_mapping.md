@@ -24,6 +24,8 @@ Two portable views are generated from the same headers:
 | [11 Account password change](kql/11_password_change.kql) | High | Persistence | T1098 Account Manipulation | `chpasswd`, `usermod -p` | every 10 min |
 | [12 Credential file access](kql/12_credential_file_access.kql) | High | Credential Access | T1003.008 /etc/passwd and /etc/shadow | reading `/etc/shadow` or `/etc/gshadow` | every 10 min |
 | [13 Reverse shell](kql/13_reverse_shell.kql) | High | Execution, Command and Control | T1059.004 Unix Shell, T1571 Non-Standard Port | `/dev/tcp/`, `nc -e`, `bash -i`… | every 10 min |
+| [14 Encoded command execution](kql/14_encoded_execution.kql) | High | Defense Evasion, Execution | T1027 Obfuscated Files or Information, T1140 Deobfuscate/Decode, T1059.004 | `base64 -d`, `base64 --decode`, `openssl enc`, `xxd -r` | every 10 min |
+| [15 Host firewall or security tampering](kql/15_firewall_tampering.kql) | High | Defense Evasion | T1562.004 Disable or Modify System Firewall, T1562.001 Disable or Modify Tools | `ufw disable`, `iptables -F`, `systemctl stop firewalld`, `setenforce 0` | every 10 min |
 
 Sentinel's `techniques` field only takes parent IDs, so the deploy script sends `T1110`, `T1059`, and so on. Sub-techniques stay in the KQL header and in the alerts the triage agent sees.
 
@@ -42,6 +44,8 @@ Sentinel's `techniques` field only takes parent IDs, so the deploy script sends 
 | Cron persistence | T1053.003 | 10 |
 | Changing the root password | T1098 | 11 |
 | Clearing shell history | T1070.003 | 09 |
+| Decoding obfuscated inline stagers (`base64 -d`, `xxd -r`) | T1027, T1140 | 14 |
+| Flushing firewall rules or disabling SELinux | T1562.004, T1562.001 | 15 |
 | Mining | T1496 | 07 |
 | IoT loader checking for a real busybox (or a honeypot) | T1082, T1497.001 | 08 |
 | Using the sensor as a proxy (direct-tcpip) | T1090 | disabled in [cowrie.cfg](../honeypot/cowrie.cfg) (`forwarding = false`) |
@@ -59,9 +63,10 @@ Ad-hoc queries in [`hunting/`](hunting/), not scheduled:
 - [honeypot_iocs_in_network.kql](hunting/honeypot_iocs_in_network.kql): honeypot-derived IOCs (from the `CowrieIOCs` watchlist, see `triage/iocs.py`) appearing in production firewall, EDR or NSG-flow telemetry.
 - [reverse_shells.kql](hunting/reverse_shells.kql): reverse shells and interactive shell upgrades (`/dev/tcp/`, `nc -e`, `socat`, inline `python`/`perl`/`php` one-liners).
 - [base64_commands.kql](hunting/base64_commands.kql): base64/hex-obfuscated command lines (`base64 -d`, `openssl enc`, `xxd -r`).
+- [defense_evasion.kql](hunting/defense_evasion.kql): firewall disabling, SELinux tampering, `chattr` immutable-bit abuse, and anti-forensics commands across sessions.
 
 ## Known limitations
 
 - Rule 01 bins by 10 minutes and runs every 10 minutes, so a burst that straddles a run boundary can split into two halves under the threshold. Rule 04 still catches the actor if they get in.
 - Rule 04 looks back one hour. Slow, low-volume guessing spread over hours does not trip it.
-- Keyword rules (02, 03, 05, 07, 09–12) match obfuscated commands only if the keyword survives, e.g. not `w''get` or base64-piped scripts. The triage agent sees the raw command text and is told to judge intent, not keywords.
+- Keyword rules (02, 03, 05, 07, 09–15) match obfuscated commands only if the keyword survives (rule 14 catches common base64/hex decode pipelines, e.g. `base64 -d`, `openssl enc`, `xxd -r`, though not shell-quote splitting like `w''get`). The triage agent sees the raw command text and is told to judge intent, not keywords.

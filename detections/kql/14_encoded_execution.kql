@@ -1,0 +1,15 @@
+// name: Encoded command execution
+// severity: High
+// tactics: DefenseEvasion, Execution
+// techniques: T1027, T1140, T1059.004
+// frequency: PT10M
+// period: PT10M
+// description: A session decoded an inline base64 or hex payload (base64 -d, openssl enc, xxd -r) to hide the executed command text from keyword rules.
+Cowrie_CL
+| where eventid == "cowrie.command.input"
+| where input contains "base64 -d" or input contains "base64 --decode"
+   or input contains "openssl enc" or input contains "xxd -r"
+| summarize Commands = make_list(input, 25),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated)
+    by src_ip, session

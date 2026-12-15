@@ -37,6 +37,13 @@
       "comment": "Detected by: 12_credential_file_access (High)"
     },
     {
+      "techniqueID": "T1027",
+      "score": 1,
+      "enabled": true,
+      "showSubtechniques": false,
+      "comment": "Detected by: 14_encoded_execution (High)"
+    },
+    {
       "techniqueID": "T1033",
       "score": 1,
       "enabled": true,
@@ -64,10 +71,10 @@
     },
     {
       "techniqueID": "T1059.004",
-      "score": 2,
+      "score": 3,
       "enabled": true,
       "showSubtechniques": true,
-      "comment": "Detected by: 03_tmp_execution (High), 13_reverse_shell (High)"
+      "comment": "Detected by: 03_tmp_execution (High), 13_reverse_shell (High), 14_encoded_execution (High)"
     },
     {
       "techniqueID": "T1070",
@@ -131,6 +138,13 @@
       "comment": "Detected by: 01_ssh_bruteforce (Medium), 04_success_after_bruteforce (High)"
     },
     {
+      "techniqueID": "T1140",
+      "score": 1,
+      "enabled": true,
+      "showSubtechniques": false,
+      "comment": "Detected by: 14_encoded_execution (High)"
+    },
+    {
       "techniqueID": "T1222",
       "enabled": true,
       "showSubtechniques": true,
@@ -162,6 +176,26 @@
       "enabled": true,
       "showSubtechniques": true,
       "comment": "Detected by: 08_busybox_probe (Medium)"
+    },
+    {
+      "techniqueID": "T1562",
+      "enabled": true,
+      "showSubtechniques": true,
+      "comment": "Parent of a covered sub-technique"
+    },
+    {
+      "techniqueID": "T1562.001",
+      "score": 1,
+      "enabled": true,
+      "showSubtechniques": true,
+      "comment": "Detected by: 15_firewall_tampering (High)"
+    },
+    {
+      "techniqueID": "T1562.004",
+      "score": 1,
+      "enabled": true,
+      "showSubtechniques": true,
+      "comment": "Detected by: 15_firewall_tampering (High)"
     },
     {
       "techniqueID": "T1571",

@@ -33,8 +33,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import anthropic
+import requests
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
@@ -45,6 +47,7 @@ log = logging.getLogger("triage")
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "triage_prompt.txt"
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
 DEFAULT_EFFORT = "medium"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_CASE_SOURCES = 8  # sources with full enrichment in one case request; the rest are listed by IP only
@@ -120,15 +123,39 @@ def build_case_message(case: Case) -> str:
 class TriageAgent:
     def __init__(self, client: anthropic.Anthropic | None = None, model: str | None = None,
                  effort: str | None = None, fallbacks: bool | None = None, system_prompt: str | None = None,
-                 budget=None):
-        self.client = client or anthropic.Anthropic(max_retries=4)
+                 budget=None, provider: str | None = None):
+        resolved_provider = provider or ("anthropic" if client is not None else os.getenv("TRIAGE_PROVIDER", "anthropic"))
+        self.provider = resolved_provider.lower()
+        if self.provider not in {"anthropic", "gemini"}:
+            raise ValueError(f"Unsupported TRIAGE_PROVIDER: {self.provider}")
+        self.client = client or (anthropic.Anthropic(max_retries=4) if self.provider == "anthropic" else None)
         self.budget = budget  # triage.budget.DailyBudget or None
-        self.model = model or os.getenv("TRIAGE_MODEL", DEFAULT_MODEL)
+        default_model = DEFAULT_GEMINI_MODEL if self.provider == "gemini" else DEFAULT_MODEL
+        env_model = os.getenv("TRIAGE_MODEL")
+        if model:
+            self.model = model
+        elif env_model and not (
+            (self.provider == "gemini" and env_model.startswith("claude-"))
+            or (self.provider == "anthropic" and env_model.startswith("gemini-"))
+        ):
+            self.model = env_model
+        else:
+            self.model = default_model
         self.effort = effort if effort is not None else os.getenv("TRIAGE_EFFORT", DEFAULT_EFFORT)
         self.fallbacks = fallbacks if fallbacks is not None else os.getenv("TRIAGE_FALLBACKS", "default") != "off"
         self.system_prompt = system_prompt or PROMPT_PATH.read_text(encoding="utf-8")
 
     def request_params(self, user_message: str) -> dict[str, Any]:
+        if self.provider == "gemini":
+            return {
+                "systemInstruction": {"parts": [{"text": self.system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_message}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 16000,
+                    "responseMimeType": "application/json",
+                    "responseSchema": _gemini_schema(OUTPUT_SCHEMA),
+                },
+            }
         output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
         if self.effort:
             output_config["effort"] = self.effort
@@ -146,6 +173,86 @@ class TriageAgent:
             params["betas"] = [FALLBACK_BETA]
             params["fallbacks"] = "default"
         return params
+
+    def _call_gemini(self, user_message: str, record: dict[str, Any]) -> dict[str, Any]:
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            record["error"] = "GEMINI_API_KEY is required when TRIAGE_PROVIDER=gemini"
+            return record
+
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{quote(self.model, safe='')}:generateContent"
+        )
+        payload = self.request_params(user_message)
+        response = None
+        for attempt in range(3):
+            try:
+                response = requests.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json=payload,
+                    timeout=(10, 120),
+                )
+            except requests.RequestException as exc:
+                if attempt == 2:
+                    record["error"] = f"Gemini API connection error: {exc}"
+                    return record
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            break
+
+        assert response is not None
+        if not response.ok:
+            try:
+                detail = response.json().get("error", {}).get("message")
+            except (ValueError, AttributeError):
+                detail = None
+            record["error"] = f"Gemini API error {response.status_code}: {detail or response.reason}"
+            return record
+        try:
+            data = response.json()
+        except ValueError as exc:
+            record["error"] = f"invalid Gemini API response: {exc}"
+            return record
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            block = (data.get("promptFeedback") or {}).get("blockReason")
+            record["error"] = f"Gemini blocked the prompt: {block}" if block else "Gemini returned no candidate"
+            return record
+
+        candidate = candidates[0]
+        finish_reason = candidate.get("finishReason")
+        usage = data.get("usageMetadata") or {}
+        cached_tokens = usage.get("cachedContentTokenCount", 0) or 0
+        prompt_tokens = usage.get("promptTokenCount", 0) or 0
+        record.update({
+            "model_served": data.get("modelVersion", self.model),
+            "stop_reason": finish_reason,
+            "request_id": response.headers.get("x-goog-request-id"),
+            "usage": {
+                "input_tokens": max(0, prompt_tokens - cached_tokens),
+                "output_tokens": (usage.get("candidatesTokenCount", 0) or 0) + (usage.get("thoughtsTokenCount", 0) or 0),
+                "cache_read_input_tokens": cached_tokens,
+                "cache_creation_input_tokens": 0,
+            },
+        })
+        if self.budget is not None:
+            self.budget.record(record["usage"], record["model_served"])
+        if finish_reason in {"SAFETY", "RECITATION"}:
+            record["error"] = f"Gemini stopped the response: {finish_reason}"
+            return record
+        if finish_reason == "MAX_TOKENS":
+            record["error"] = "hit maxOutputTokens before finishing the verdict"
+            return record
+
+        parts = candidate.get("content", {}).get("parts", [])
+        text = next((part["text"] for part in parts if isinstance(part.get("text"), str)), None)
+        return self._parse_text(text, record)
 
     def triage(self, alert: dict[str, Any], enrichment: dict[str, Any]) -> dict[str, Any]:
         """One request for one alert."""
@@ -166,6 +273,11 @@ class TriageAgent:
             return record
         started = time.monotonic()
         try:
+            if self.provider == "gemini":
+                return self._call_gemini(user_message, record)
+            if self.client is None:
+                record["error"] = "Anthropic client is not configured"
+                return record
             response = self.client.beta.messages.create(**self.request_params(user_message))
         except anthropic.APIStatusError as exc:
             record["error"] = f"API error {exc.status_code}: {exc.message}"
@@ -205,6 +317,12 @@ class TriageAgent:
         if text is None:
             record["error"] = "no text block in response"
             return record
+        return self._parse_text(text, record)
+
+    def _parse_text(self, text: str | None, record: dict[str, Any]) -> dict[str, Any]:
+        if text is None:
+            record["error"] = "no text in model response"
+            return record
         try:
             data = json.loads(text)
             data["confidence"] = min(1.0, max(0.0, float(data.get("confidence", 0))))
@@ -213,6 +331,23 @@ class TriageAgent:
             record["error"] = f"invalid verdict JSON: {exc}"
             record["raw_text"] = text[:2000]
         return record
+
+
+def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Convert the shared JSON schema to Gemini's supported schema subset."""
+    converted: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "additionalProperties":
+            continue
+        if key == "type":
+            converted[key] = value.upper()
+        elif key == "properties":
+            converted[key] = {name: _gemini_schema(item) for name, item in value.items()}
+        elif key == "items":
+            converted[key] = _gemini_schema(value)
+        else:
+            converted[key] = value
+    return converted
 
 
 def expand_case(case: Case, shared: dict[str, Any]) -> list[dict[str, Any]]:
@@ -237,11 +372,12 @@ def triage_batch(agent: TriageAgent, messages: dict[str, str], poll_seconds: flo
     error (the record says so) and can be retried live. Results can take up to 24 hours; most batches
     finish within the hour. Not for latency-sensitive work: use it for evaluations and backfills.
     """
-    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
-    from anthropic.types.messages.batch_create_params import Request
-
+    if agent.provider != "anthropic":
+        raise ValueError("The --batch option is currently supported only with TRIAGE_PROVIDER=anthropic")
     if not messages:
         return {}
+    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+    from anthropic.types.messages.batch_create_params import Request
     plain = TriageAgent(client=agent.client, model=agent.model, effort=agent.effort, fallbacks=False,
                         system_prompt=agent.system_prompt)
     requests = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**plain.request_params(msg)))
@@ -280,6 +416,8 @@ def triage_pairs(agent: TriageAgent, pairs: list[tuple[dict[str, Any], dict[str,
                  workers: int, batch: bool = False) -> dict[str, dict[str, Any]]:
     """Triage (alert, enrichment) pairs per case or per alert. Returns alert_id -> result record."""
     if batch:
+        if agent.provider != "anthropic":
+            raise ValueError("The --batch option is currently supported only with TRIAGE_PROVIDER=anthropic")
         if mode == "case":
             cases = build_cases(pairs)
             out = triage_batch(agent, {c.case_id: build_case_message(c) for c in cases})
@@ -361,10 +499,15 @@ def run_cycle(args: argparse.Namespace, agent: TriageAgent | None, store, writer
     pairs = list(zip(alerts, contexts, strict=True))
 
     if args.dry_run:
-        dry = TriageAgent(client=anthropic.Anthropic(api_key="dry-run"))
+        provider = (args.provider or os.getenv("TRIAGE_PROVIDER", "anthropic")).lower()
+        dry = TriageAgent(client=anthropic.Anthropic(api_key="dry-run") if provider == "anthropic" else None,
+                          provider=provider, model=args.model)
         message = build_case_message(build_cases(pairs)[0]) if args.mode == "case" else build_user_message(*pairs[0])
         params = dry.request_params(message)
-        params["system"] = [{**params["system"][0], "text": f"<{len(dry.system_prompt)} chars from {PROMPT_PATH.name}>"}]
+        if dry.provider == "gemini":
+            params["systemInstruction"] = {"parts": [{"text": f"<{len(dry.system_prompt)} chars from {PROMPT_PATH.name}>"}]}
+        else:
+            params["system"] = [{**params["system"][0], "text": f"<{len(dry.system_prompt)} chars from {PROMPT_PATH.name}>"}]
         print(json.dumps(params, indent=2))
         return 0
 
@@ -415,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--sentinel", action="store_true", help="run the KQL detections in Sentinel instead")
     src.add_argument("--lookback", type=parse_duration, default=timedelta(hours=24), help="Sentinel window (default 24h)")
     parser.add_argument("--rule", action="append", help="only this rule id (repeatable), e.g. 02_download_command")
+    parser.add_argument("--provider", choices=("anthropic", "gemini"),
+                        help="LLM provider override (default: TRIAGE_PROVIDER or anthropic)")
+    parser.add_argument("--model", help="model id override (default: TRIAGE_MODEL or provider default)")
     parser.add_argument("--batch", action="store_true",
                         help="backfill through the Message Batches API at half price (asynchronous, not with --watch)")
     parser.add_argument("--mode", choices=("case", "alert"), default="case",
@@ -445,8 +591,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+    effective_provider = (args.provider or os.getenv("TRIAGE_PROVIDER", "anthropic")).lower()
     if args.batch and args.watch:
         parser.error("--batch is for backfills and evaluations; batches can take hours, so not with --watch")
+    if args.batch and effective_provider != "anthropic":
+        parser.error("--batch is currently supported only with TRIAGE_PROVIDER=anthropic")
 
     from triage.store import Store
 
@@ -465,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
 
         budget = DailyBudget(args.daily_budget, store)
         log.info("Daily budget: %s", budget.describe())
-    agent = None if args.dry_run else TriageAgent(budget=budget)
+    agent = None if args.dry_run else TriageAgent(budget=budget, provider=args.provider, model=args.model)
     cache = IntelCache()
     notifier = None
     if args.notify_webhook and not args.dry_run:
